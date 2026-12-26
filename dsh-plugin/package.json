@@ -3,7 +3,7 @@
   "version": "1.5.5",
   "private": false,
   "type": "module",
-  "description": "RustDesk 远程桌面工作台（Linux / Windows）：与桌面端双向共享登录鉴权、插件内卸载与重装客户端、零启动拖累及三端安装包下载。",
+  "description": "跨平台远程桌面工作台：与桌面端双向共享登录鉴权、插件内一键卸载与重装客户端、零密钥账号互联及三端安装包下载。",
   "license": "AGPL-3.0",
   "repository": {
     "type": "git",

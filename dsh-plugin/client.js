@@ -1023,7 +1023,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'rd-title-row' },
-              h('h2', { className: 'rd-title' }, 'RustDesk 远程桌面'),
+              h('h2', { className: 'rd-title' }, '远程桌面工作台'),
               session.logged_in
                 ? h('span', { className: 'rd-badge rd-badge-ok' }, `已与桌面端共享登录 · ${session.username}`)
                 : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录（桌面端 / DSH 双向共享）'),
@@ -2223,7 +2223,7 @@ window.__ModuleLoader__.load({
             h(
               'summary',
               { className: 'rd-intro-summary' },
-              h('span', null, '关于「RustDesk 远程桌面」插件与架构说明'),
+              h('span', null, '关于「远程桌面」插件与架构说明'),
               h('span', { className: 'rd-badge rd-badge-subtle' }, 'v1.5.5 · 点击展开/收起'),
             ),
             h(
