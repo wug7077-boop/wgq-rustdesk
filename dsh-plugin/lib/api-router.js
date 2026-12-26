@@ -12,7 +12,14 @@ import {
   writePluginConfig,
 } from './config-store.js';
 import { getDownloadCatalog, resolveLocalArtifact } from './downloads.js';
+import { reinstallClient, uninstallClient } from './installer.js';
 import { inspectRuntimeStatus, performRuntimeAction } from './platform.js';
+import {
+  fetchSharedDevices,
+  getSharedSession,
+  loginSharedSession,
+  logoutSharedSession,
+} from './shared-auth.js';
 
 export const API_PREFIX = '/rustdesk/api';
 
@@ -93,29 +100,34 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         return;
       }
 
-      // GET /overview (lazy snapshot for dashboard)
+      // GET /overview (lazy snapshot for dashboard — reads shared desktop auth)
       if (method === 'GET' && pathname === '/overview') {
-        const [runtime, statusRes, downloads] = await Promise.all([
+        const [runtime, sharedAuth, downloads] = await Promise.all([
           inspectRuntimeStatus({ customPath: pluginCfg.binaryPath }),
-          runRustDeskCli(['status', '--json'], { ...cliOpts, timeoutMs: 8000 }),
+          getSharedSession({ cliOpts }),
           getDownloadCatalog(pluginCfg, { includeSha256: false }),
         ]);
         const clientCfg = readClientOptions();
         sendJson(res, 200, {
           ok: true,
           runtime,
-          session: statusRes.data || {
-            logged_in: false,
-            username: '',
-            is_admin: false,
-            server: '',
-            device_id: '',
-          },
-          sessionError: statusRes.ok ? null : statusRes.error,
+          session: sharedAuth.session,
+          sessionError: sharedAuth.sessionError,
           clientOptions: clientCfg.options,
           clientConfigDir: clientCfg.configDir,
           pluginConfig: pluginCfg,
           downloads,
+        });
+        return;
+      }
+
+      // GET /auth/session (lightweight shared-auth sync check)
+      if (method === 'GET' && pathname === '/auth/session') {
+        const sharedAuth = await getSharedSession({ cliOpts });
+        sendJson(res, 200, {
+          ok: true,
+          session: sharedAuth.session,
+          sessionError: sharedAuth.sessionError,
         });
         return;
       }
@@ -199,7 +211,40 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         return;
       }
 
-      // POST /auth/login (password sent via stdin ONLY)
+      // POST /client/uninstall (in-plugin client uninstall — Linux & Windows)
+      if (method === 'POST' && pathname === '/client/uninstall') {
+        const body = await readJsonBody(req);
+        const result = await uninstallClient({
+          keepConfig: body.keepConfig !== false,
+          sudoPassword: String(body.sudoPassword || ''),
+          customPath: pluginCfg.binaryPath,
+        });
+        const sharedAuth = await getSharedSession({ cliOpts });
+        sendJson(res, result.ok ? 200 : 400, {
+          ...result,
+          session: sharedAuth.session,
+        });
+        return;
+      }
+
+      // POST /client/reinstall (in-plugin client install / reinstall / upgrade — Linux & Windows)
+      if (method === 'POST' && pathname === '/client/reinstall') {
+        const body = await readJsonBody(req);
+        const result = await reinstallClient({
+          pluginCfg,
+          sourceUrl: String(body.sourceUrl || '').trim(),
+          keepConfig: body.keepConfig !== false,
+          sudoPassword: String(body.sudoPassword || ''),
+        });
+        const sharedAuth = await getSharedSession({ cliOpts });
+        sendJson(res, result.ok ? 200 : 400, {
+          ...result,
+          session: sharedAuth.session,
+        });
+        return;
+      }
+
+      // POST /auth/login (bidirectional shared login with desktop client; password via stdin/body only)
       if (method === 'POST' && pathname === '/auth/login') {
         const body = await readJsonBody(req);
         const server = String(body.server || '').trim();
@@ -209,39 +254,47 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           sendJson(res, 400, { ok: false, error: '请填写服务端地址、用户名和密码' });
           return;
         }
-        const resCli = await runRustDeskCli(
-          ['login', '--server', server, '--username', username, '--password-stdin', '--json'],
-          { ...cliOpts, stdinText: `${password}\n`, timeoutMs: 20000 },
-        );
-        sendJson(res, resCli.ok ? 200 : 400, {
-          ok: resCli.ok,
-          data: resCli.data,
-          error: resCli.error,
+        const loginRes = await loginSharedSession({
+          server,
+          username,
+          password,
+          cliOpts,
+        });
+        const sharedAuth = loginRes.ok ? await getSharedSession({ cliOpts }) : null;
+        sendJson(res, loginRes.ok ? 200 : 400, {
+          ok: loginRes.ok,
+          mode: loginRes.mode || null,
+          sharedWithDesktop: Boolean(loginRes.sharedWithDesktop),
+          data: loginRes.data,
+          session: sharedAuth?.session || null,
+          error: loginRes.error,
         });
         return;
       }
 
-      // POST /auth/logout
+      // POST /auth/logout (clears both DSH & desktop shared auth)
       if (method === 'POST' && pathname === '/auth/logout') {
-        const resCli = await runRustDeskCli(['logout', '--json'], { ...cliOpts, timeoutMs: 12000 });
-        sendJson(res, resCli.ok ? 200 : 400, {
-          ok: resCli.ok,
-          data: resCli.data,
-          error: resCli.error,
+        const logoutRes = await logoutSharedSession({ cliOpts });
+        const sharedAuth = await getSharedSession({ cliOpts });
+        sendJson(res, logoutRes.ok ? 200 : 400, {
+          ok: logoutRes.ok,
+          sharedWithDesktop: true,
+          data: logoutRes.data,
+          session: sharedAuth.session,
+          error: logoutRes.error,
         });
         return;
       }
 
       // GET /devices
       if (method === 'GET' && pathname === '/devices') {
-        const args = ['devices', '--json'];
-        if (searchParams.get('online') === '1') args.push('--online');
-        const resCli = await runRustDeskCli(args, { ...cliOpts, timeoutMs: 12000 });
-        sendJson(res, resCli.ok ? 200 : 400, {
-          ok: resCli.ok,
-          devices: resCli.data?.devices || [],
-          data: resCli.data,
-          error: resCli.error,
+        const onlineOnly = searchParams.get('online') === '1';
+        const resDev = await fetchSharedDevices({ onlineOnly, cliOpts });
+        sendJson(res, resDev.ok ? 200 : 400, {
+          ok: resDev.ok,
+          devices: resDev.devices || [],
+          data: resDev.data,
+          error: resDev.error,
         });
         return;
       }

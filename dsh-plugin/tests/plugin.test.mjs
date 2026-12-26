@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { apply as applyHost, name as pluginName } from '../index.js';
 import { admitRequest } from '../lib/admission.js';
@@ -19,11 +20,21 @@ import {
   writePluginConfig,
 } from '../lib/config-store.js';
 import { getDownloadCatalog } from '../lib/downloads.js';
+import { isValidDebFile, validateDownloadUrl } from '../lib/installer.js';
 import {
   getCandidateBinaries,
   isTrayAutostartEnabled,
   setTrayAutostart,
 } from '../lib/platform.js';
+import {
+  clearSharedDesktopAuthFiles,
+  loginSharedSession,
+  normalizeApiUrl,
+  readSharedDesktopAuthFiles,
+  writeSharedDesktopAuthFiles,
+} from '../lib/shared-auth.js';
+
+const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function makeMockRes() {
   let status = 200;
@@ -254,4 +265,95 @@ test('download catalog exposes Android, Linux, and Windows URLs with override su
   assert.equal(typeof byId.linux.localAvailable, 'boolean');
   assert.equal(byId.android.localAvailable, Boolean(byId.android.localUrl));
   assert.equal(byId.linux.localAvailable, Boolean(byId.linux.localUrl));
+});
+
+test('plugin manifest exposes Chinese metadata, icon, and omits top-level README above config', () => {
+  const pkg = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8'));
+  const zh = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'locale', 'zh.json'), 'utf8'));
+  const en = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'locale', 'en.json'), 'utf8'));
+
+  assert.equal(pkg.exports['./locale/*.json'], './locale/*.json');
+  assert.equal(pkg.exports['./icon'], './icon.svg');
+  assert.ok(/[\u4e00-\u9fff]/.test(zh.meta.title), 'zh meta.title should contain Chinese');
+  assert.equal(zh.meta.detail, undefined, 'meta.detail should stay unset so intro does not sit above config');
+  assert.ok(en.meta.title);
+  assert.equal(existsSync(path.join(PLUGIN_DIR, 'icon.svg')), true);
+  assert.equal(existsSync(path.join(PLUGIN_DIR, 'README.md')), false, 'README.md must not sit inside dsh-plugin/ above config');
+});
+
+test('shared desktop auth reads/writes/clears TOML cleanly and supports direct DSH login fallback', async () => {
+  assert.equal(normalizeApiUrl('192.168.1.10'), 'http://192.168.1.10:21114');
+  assert.equal(normalizeApiUrl('https://rd.example.com/'), 'https://rd.example.com');
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'wgq-rd-shared-auth-'));
+  try {
+    const configOpts = { env: { RUSTDESK_CONFIG_DIR: tmp } };
+    writeSharedDesktopAuthFiles({
+      apiUrl: 'http://192.168.1.10:21114',
+      rdvServer: '192.168.1.10:21116',
+      relayServer: '192.168.1.10:21117',
+      internalKey: 'internal-pub-key',
+      accessToken: 'jwt-secret-token',
+      username: 'alice',
+      isAdmin: true,
+    }, configOpts);
+
+    const readBack = readSharedDesktopAuthFiles(configOpts);
+    assert.equal(readBack.username, 'alice');
+    assert.equal(readBack.isAdmin, true);
+    assert.equal(readBack.server, 'http://192.168.1.10:21114');
+    assert.equal(readBack.token, 'jwt-secret-token');
+
+    clearSharedDesktopAuthFiles(configOpts);
+    const afterClear = readSharedDesktopAuthFiles(configOpts);
+    assert.equal(afterClear.token, '');
+    assert.equal(afterClear.username, '');
+
+    // Direct DSH login fallback when CLI binary is absent
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        access_token: 'tok-from-dsh',
+        user: { name: 'bob', display_name: 'Bob', is_admin: false },
+        server_config: {
+          key: 'hidden-key',
+          ports: { api_port: 21114, rendezvous_port: 21116, relay_port: 21117 },
+        },
+      }),
+    });
+    const loginRes = await loginSharedSession({
+      server: '192.168.1.20',
+      username: 'bob',
+      password: 'secret',
+      runCliImpl: async () => ({ ok: false, exitCode: 127, error: 'not installed' }),
+      configOpts,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(loginRes.ok, true);
+    assert.equal(loginRes.mode, 'direct-shared-config');
+    assert.equal(loginRes.sharedWithDesktop, true);
+    assert.equal(loginRes.data.key, undefined);
+    assert.equal(readSharedDesktopAuthFiles(configOpts).username, 'bob');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('installer validates download URLs and Debian package magic header', () => {
+  assert.equal(validateDownloadUrl('https://github.com/wug7077-boop/wgq-rustdesk/releases/latest/download/a.deb') !== null, true);
+  assert.equal(validateDownloadUrl('file:///etc/passwd'), null);
+  assert.equal(validateDownloadUrl('javascript:alert(1)'), null);
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'wgq-rd-deb-'));
+  try {
+    const validDeb = path.join(tmp, 'good.deb');
+    const badDeb = path.join(tmp, 'bad.deb');
+    writeFileSync(validDeb, Buffer.concat([Buffer.from('!<arch>\n'), Buffer.alloc(2048, 0x20)]));
+    writeFileSync(badDeb, '<html>404 Not Found</html>');
+    assert.equal(isValidDebFile(validDeb), true);
+    assert.equal(isValidDebFile(badDeb), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

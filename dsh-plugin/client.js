@@ -432,6 +432,58 @@ window.__ModuleLoader__.load({
   .rd-modal-foot { flex-direction: column-reverse; align-items: stretch; }
   .rd-modal-foot .rd-btn { width: 100%; }
 }
+.rd-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--wb-text-1);
+  cursor: pointer;
+}
+.rd-check-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--wb-brand);
+}
+.rd-intro-details {
+  background: var(--wb-card-bg);
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-lg);
+  padding: 12px 16px;
+}
+.rd-intro-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-text-2);
+}
+.rd-intro-summary::-webkit-details-marker { display: none; }
+.rd-intro-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-border-1);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.rd-intro-item {
+  background: var(--wb-surface-2);
+  border: 1px solid var(--wb-border-1);
+  border-radius: var(--wb-radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rd-intro-item strong { font-size: 12.5px; color: var(--wb-text-1); }
+.rd-intro-item p { margin: 0; font-size: 12px; color: var(--wb-text-2); line-height: 1.5; }
+@media (max-width: 760px) {
+  .rd-intro-body { grid-template-columns: 1fr; }
+}
 @media (max-width: 640px) and (pointer: coarse) {
   .rd-input, .rd-select { font-size: 16px; }
 }
@@ -472,7 +524,10 @@ window.__ModuleLoader__.load({
       let data = null;
       try { data = await res.json(); } catch {}
       if (!res.ok || (data && data.ok === false)) {
-        throw new Error(data?.error || `HTTP ${res.status}`);
+        const err = new Error(data?.error || `HTTP ${res.status}`);
+        err.data = data;
+        err.status = res.status;
+        throw err;
       }
       return data || { ok: true };
     }
@@ -545,7 +600,8 @@ window.__ModuleLoader__.load({
     }
 
     function RustDeskWorkbenchPanel() {
-      const [tab, setTab] = useState('devices');
+      // 配置放上：默认直达「配置与登录」页，插件介绍折叠置于最底部
+      const [tab, setTab] = useState('config');
       const [loading, setLoading] = useState(true);
       const [busy, setBusy] = useState(false);
       const [notice, setNotice] = useState(null);
@@ -554,10 +610,19 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('all');
       const [search, setSearch] = useState('');
 
-      // Login form
+      // Login form (bidirectional shared auth with desktop client)
       const [loginServer, setLoginServer] = useState('');
       const [loginUser, setLoginUser] = useState('');
       const [loginPass, setLoginPass] = useState('');
+      const [showSwitchLogin, setShowSwitchLogin] = useState(false);
+
+      // In-plugin client install / reinstall / uninstall modal
+      const [pkgModal, setPkgModal] = useState(null); // null | 'reinstall' | 'uninstall'
+      const [pkgKeepConfig, setPkgKeepConfig] = useState(true);
+      const [pkgSudoPass, setPkgSudoPass] = useState('');
+      const [pkgSourceUrl, setPkgSourceUrl] = useState('');
+      const [pkgLogs, setPkgLogs] = useState('');
+      const [pkgNeedSudo, setPkgNeedSudo] = useState(false);
 
       // Plugin / download config form
       const [binaryPath, setBinaryPath] = useState('');
@@ -638,6 +703,50 @@ window.__ModuleLoader__.load({
         ensureStyleInjected();
         refreshAll();
       }, []);
+
+      // Auto-sync shared desktop authentication whenever browser regains focus
+      const sessionSigRef = React.useRef('');
+      useEffect(() => {
+        const s = overview?.session;
+        if (s) {
+          sessionSigRef.current = `${Boolean(s.logged_in)}|${s.username || ''}|${s.server || ''}|${s.device_id || ''}`;
+        }
+      }, [overview?.session]);
+
+      useEffect(() => {
+        let active = true;
+        const checkSharedSession = async () => {
+          if (!active || document.hidden) return;
+          try {
+            const res = await apiFetch('/auth/session');
+            const s = res?.session;
+            if (!active || !s) return;
+            const nextSig = `${Boolean(s.logged_in)}|${s.username || ''}|${s.server || ''}|${s.device_id || ''}`;
+            if (sessionSigRef.current && nextSig !== sessionSigRef.current) {
+              sessionSigRef.current = nextSig;
+              await refreshAll();
+              showNotice(
+                'ok',
+                s.logged_in
+                  ? `已自动同步桌面端登录态：${s.username}`
+                  : '检测到桌面端已退出登录，DSH 登录态已同步清空',
+              );
+            }
+          } catch {
+            // ignore transient background checks
+          }
+        };
+        const onVis = () => { if (!document.hidden) checkSharedSession(); };
+        window.addEventListener('focus', checkSharedSession);
+        document.addEventListener('visibilitychange', onVis);
+        const iv = setInterval(checkSharedSession, 12000);
+        return () => {
+          active = false;
+          window.removeEventListener('focus', checkSharedSession);
+          document.removeEventListener('visibilitychange', onVis);
+          clearInterval(iv);
+        };
+      }, [refreshAll, showNotice]);
 
       useEffect(() => {
         if (tab === 'admin' && overview?.session?.is_admin) {
@@ -731,12 +840,18 @@ window.__ModuleLoader__.load({
         e.preventDefault();
         setBusy(true);
         try {
-          await apiFetch('/auth/login', {
+          const res = await apiFetch('/auth/login', {
             method: 'POST',
             body: JSON.stringify({ server: loginServer, username: loginUser, password: loginPass }),
           });
           setLoginPass('');
-          showNotice('ok', '账号登录成功，设备列表与服务端配置已自动同步（全程零 Key）');
+          setShowSwitchLogin(false);
+          showNotice(
+            'ok',
+            res?.mode === 'direct-shared-config'
+              ? 'DSH 登录成功并已写入共享配置，安装/打开桌面端后自动共享登录态'
+              : '登录成功并已与桌面端及后台服务双向共享鉴权（全程零 Key）',
+          );
           await refreshAll();
         } catch (err) {
           showNotice('err', `登录失败: ${err.message}`);
@@ -746,12 +861,59 @@ window.__ModuleLoader__.load({
       };
 
       const handleLogout = async () => {
+        if (!window.confirm('退出登录将同步清空桌面端与 DSH 的共享登录态，确定继续吗？')) return;
         setBusy(true);
         try {
           await apiFetch('/auth/logout', { method: 'POST' });
-          showNotice('ok', '已退出当前账号会话');
+          setShowSwitchLogin(false);
+          showNotice('ok', '已退出登录，桌面端与 DSH 共享登录态已同步清除');
           await refreshAll();
         } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const openPkgModal = (mode) => {
+        setPkgModal(mode);
+        setPkgKeepConfig(true);
+        setPkgSudoPass('');
+        setPkgSourceUrl('');
+        setPkgLogs('');
+        setPkgNeedSudo(false);
+      };
+
+      const handlePkgSubmit = async (e) => {
+        e.preventDefault();
+        if (!pkgModal) return;
+        const isUninstall = pkgModal === 'uninstall';
+        if (isUninstall && !pkgKeepConfig) {
+          if (!window.confirm('您取消了「保留配置」，卸载将同时清除本机 RustDesk 账号与配置目录，确定继续吗？')) {
+            return;
+          }
+        }
+        setBusy(true);
+        setPkgLogs(isUninstall ? '正在卸载本机 RustDesk 客户端...' : '正在准备并安装本机 RustDesk 客户端...');
+        const sudoToSend = pkgSudoPass;
+        setPkgSudoPass('');
+        try {
+          const endpoint = isUninstall ? '/client/uninstall' : '/client/reinstall';
+          const payload = isUninstall
+            ? { keepConfig: pkgKeepConfig, sudoPassword: sudoToSend }
+            : { keepConfig: pkgKeepConfig, sourceUrl: pkgSourceUrl.trim(), sudoPassword: sudoToSend };
+          const res = await apiFetch(endpoint, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          setPkgLogs(res.logs || res.message || '操作已完成');
+          setPkgNeedSudo(false);
+          showNotice('ok', res.message || (isUninstall ? '客户端已卸载' : '客户端安装/重装完成'));
+          await refreshAll();
+        } catch (err) {
+          const needSudo = Boolean(err?.data?.needsSudoPassword);
+          setPkgNeedSudo(needSudo);
+          setPkgLogs([err?.data?.logs, `ERROR: ${err.message}`].filter(Boolean).join('\n'));
           showNotice('err', err.message);
         } finally {
           setBusy(false);
@@ -841,8 +1003,8 @@ window.__ModuleLoader__.load({
       };
 
       const tabs = [
-        { id: 'devices', label: '设备与运行', badge: session.logged_in ? `${onlineCount}/${devices.length}` : null },
-        { id: 'config', label: '账号与配置' },
+        { id: 'config', label: '配置与登录' },
+        { id: 'devices', label: '我的设备', badge: session.logged_in ? `${onlineCount}/${devices.length}` : null },
         { id: 'downloads', label: '客户端下载', badge: '3 端' },
         { id: 'deploy', label: 'SSH 部署' },
         ...(session.is_admin ? [{ id: 'admin', label: '服务端运维' }] : []),
@@ -861,9 +1023,13 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'rd-title-row' },
-              h('h2', { className: 'rd-title' }, 'wgq-rustdesk 远程工作台'),
-              h('span', { className: 'rd-badge rd-badge-info' }, 'Linux / Windows 通用'),
-              h('span', { className: 'rd-badge rd-badge-ok' }, '与 DSH 生命周期解耦'),
+              h('h2', { className: 'rd-title' }, 'RustDesk 远程桌面'),
+              session.logged_in
+                ? h('span', { className: 'rd-badge rd-badge-ok' }, `已与桌面端共享登录 · ${session.username}`)
+                : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录（桌面端 / DSH 双向共享）'),
+              runtime.serviceRunning
+                ? h('span', { className: 'rd-badge rd-badge-info' }, '后台服务运行中')
+                : h('span', { className: 'rd-badge rd-badge-warn' }, runtime.installed ? '服务未启动' : '客户端未安装'),
             ),
             h(
               'div',
@@ -876,7 +1042,7 @@ window.__ModuleLoader__.load({
                   disabled: busy || loading,
                   onClick: refreshAll,
                 },
-                loading ? '刷新中...' : '刷新状态',
+                loading ? '同步中...' : '同步状态',
               ),
               h(
                 'button',
@@ -953,7 +1119,13 @@ window.__ModuleLoader__.load({
                   : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录'),
               ),
               h('div', { className: 'rd-hero-val' }, session.logged_in ? session.username : '未登录'),
-              h('div', { className: 'rd-hero-sub rd-mono' }, session.server || '请在「账号与配置」登录'),
+              h(
+                'div',
+                { className: 'rd-hero-sub rd-mono' },
+                session.logged_in
+                  ? `${session.server || '-'} · 双方共享`
+                  : '桌面端或 DSH 内登录均双向共享',
+              ),
             ),
             h(
               'div',
@@ -1231,121 +1403,256 @@ window.__ModuleLoader__.load({
               )
             : null,
 
-          // TAB 2: ACCOUNT & CLIENT CONFIG
+          // TAB 2: ACCOUNT, SHARED AUTH, INSTALL/UNINSTALL & CLIENT CONFIG (PRIMARY TOP VIEW)
           tab === 'config'
             ? h(
                 'div',
                 { className: 'rd-grid-2' },
-                // Account login / session card
+                // Left Column: Shared Login Auth + Client Install/Uninstall/Service
                 h(
                   'div',
-                  { className: 'rd-card rd-stack' },
+                  { className: 'rd-stack' },
+                  // Shared Authentication Card
                   h(
                     'div',
-                    { className: 'rd-card-head' },
+                    { className: 'rd-card rd-stack' },
                     h(
                       'div',
-                      null,
-                      h('h3', { className: 'rd-card-title' }, '账号会话（零 Key 托管）'),
-                      h('p', { className: 'rd-sub' }, '所有客户端登录、配置入口统一收口于 DSH Web'),
+                      { className: 'rd-card-head' },
+                      h(
+                        'div',
+                        null,
+                        h('h3', { className: 'rd-card-title' }, '账号登录（与桌面端双向共享鉴权）'),
+                        h('p', { className: 'rd-sub' }, '桌面端与 DSH 共用同一套登录会话：任意一端登录或退出，另一端自动同步，全程零服务端 Key。'),
+                      ),
+                      session.logged_in
+                        ? h('span', { className: 'rd-badge rd-badge-ok' }, '已共享登录')
+                        : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录'),
                     ),
                     session.logged_in
-                      ? h('span', { className: 'rd-badge rd-badge-ok' }, '已登录')
-                      : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录'),
+                      ? h(
+                          'div',
+                          { className: 'rd-subcard rd-stack' },
+                          h(
+                            'div',
+                            { className: 'rd-between' },
+                            h(
+                              'div',
+                              null,
+                              h(
+                                'div',
+                                { className: 'rd-row' },
+                                h('strong', { style: { fontSize: 13.5 } }, session.username),
+                                session.is_admin
+                                  ? h('span', { className: 'rd-badge rd-badge-warn' }, '管理员')
+                                  : h('span', { className: 'rd-badge rd-badge-info' }, '普通用户'),
+                                h(
+                                  'span',
+                                  { className: 'rd-badge rd-badge-ok' },
+                                  session.sync_source === 'desktop-config-file' ? '共享配置文件已同步' : '桌面端 IPC 已同步',
+                                ),
+                              ),
+                              h(
+                                'div',
+                                { className: 'rd-muted rd-mono', style: { fontSize: 11.5, marginTop: 4 } },
+                                `${session.server || '-'} · 设备 ID ${formatId(session.device_id)}`,
+                              ),
+                            ),
+                          ),
+                          h(
+                            'div',
+                            { className: 'rd-actions' },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rd-btn rd-btn-xs rd-btn-primary',
+                                disabled: busy,
+                                onClick: () => setTab('devices'),
+                              },
+                              `查看我的设备 (${devices.length})`,
+                            ),
+                            runtime.installed
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'rd-btn rd-btn-xs',
+                                    disabled: busy,
+                                    onClick: () => runRuntimeAction('reopen-gui'),
+                                  },
+                                  '刷新桌面端窗口',
+                                )
+                              : null,
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rd-btn rd-btn-xs',
+                                disabled: busy,
+                                onClick: () => setShowSwitchLogin((v) => !v),
+                              },
+                              showSwitchLogin ? '收起切换表单' : '切换账号',
+                            ),
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rd-btn rd-btn-xs rd-btn-danger',
+                                disabled: busy,
+                                onClick: handleLogout,
+                              },
+                              '退出登录',
+                            ),
+                          ),
+                        )
+                      : null,
+                    (!session.logged_in || showSwitchLogin)
+                      ? h(
+                          'form',
+                          { className: 'rd-stack', onSubmit: handleLogin },
+                          h(
+                            'div',
+                            { className: 'rd-field' },
+                            h('label', { className: 'rd-label' }, '服务端地址（IP 或域名，默认 21114）'),
+                            h('input', {
+                              className: 'rd-input rd-mono',
+                              value: loginServer,
+                              onChange: (e) => setLoginServer(e.target.value),
+                              placeholder: 'http://192.168.1.10:21114',
+                            }),
+                          ),
+                          h(
+                            'div',
+                            { className: 'rd-field' },
+                            h('label', { className: 'rd-label' }, '用户名'),
+                            h('input', {
+                              className: 'rd-input',
+                              value: loginUser,
+                              onChange: (e) => setLoginUser(e.target.value),
+                              placeholder: '输入账号名',
+                            }),
+                          ),
+                          h(
+                            'div',
+                            { className: 'rd-field' },
+                            h('label', { className: 'rd-label' }, '密码（仅通过 stdin / HTTPS 安全传递，绝不明文落盘）'),
+                            h('input', {
+                              type: 'password',
+                              className: 'rd-input',
+                              value: loginPass,
+                              onChange: (e) => setLoginPass(e.target.value),
+                              placeholder: '输入账号密码',
+                            }),
+                          ),
+                          h(
+                            'div',
+                            { className: 'rd-actions' },
+                            h(
+                              'button',
+                              { type: 'submit', className: 'rd-btn rd-btn-primary', disabled: busy },
+                              session.logged_in ? '切换并同步桌面端' : '在 DSH 内登录并同步桌面端',
+                            ),
+                            !session.logged_in
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'rd-btn',
+                                    disabled: busy || loading,
+                                    onClick: refreshAll,
+                                  },
+                                  '检测桌面端已有登录态',
+                                )
+                              : null,
+                          ),
+                        )
+                      : null,
                   ),
+
+                  // In-plugin Client Install / Reinstall / Uninstall Card
                   h(
-                    'form',
-                    { className: 'rd-stack', onSubmit: handleLogin },
+                    'div',
+                    { className: 'rd-card rd-stack' },
                     h(
                       'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, '服务端地址（IP 或域名，默认 21114）'),
-                      h('input', {
-                        className: 'rd-input rd-mono',
-                        value: loginServer,
-                        onChange: (e) => setLoginServer(e.target.value),
-                        placeholder: 'http://192.168.1.10:21114',
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, '用户名'),
-                      h('input', {
-                        className: 'rd-input',
-                        value: loginUser,
-                        onChange: (e) => setLoginUser(e.target.value),
-                        placeholder: '输入账号名',
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, '密码（仅通过 stdin 安全传递）'),
-                      h('input', {
-                        type: 'password',
-                        className: 'rd-input',
-                        value: loginPass,
-                        onChange: (e) => setLoginPass(e.target.value),
-                        placeholder: '输入账号密码',
-                      }),
+                      { className: 'rd-card-head' },
+                      h(
+                        'div',
+                        null,
+                        h('h3', { className: 'rd-card-title' }, '本机客户端卸载与重新安装'),
+                        h(
+                          'p',
+                          { className: 'rd-sub rd-mono' },
+                          runtime.installed
+                            ? `已安装：${runtime.binaryPath || '-'} (${runtime.platform || '-'})`
+                            : `未检测到本机客户端 (${runtime.platform || '-'})`,
+                        ),
+                      ),
+                      runtime.installed
+                        ? h('span', { className: 'rd-badge rd-badge-ok' }, '已安装')
+                        : h('span', { className: 'rd-badge rd-badge-warn' }, '未安装'),
                     ),
                     h(
                       'div',
                       { className: 'rd-actions' },
                       h(
                         'button',
-                        { type: 'submit', className: 'rd-btn rd-btn-primary', disabled: busy },
-                        session.logged_in ? '切换 / 重新登录' : '登录并同步设备',
+                        {
+                          type: 'button',
+                          className: 'rd-btn rd-btn-primary',
+                          disabled: busy,
+                          onClick: () => openPkgModal('reinstall'),
+                        },
+                        runtime.installed ? '重新安装 / 升级客户端' : '一键安装本机客户端',
                       ),
-                      session.logged_in
+                      runtime.installed
                         ? h(
                             'button',
                             {
                               type: 'button',
                               className: 'rd-btn rd-btn-danger',
                               disabled: busy,
-                              onClick: handleLogout,
+                              onClick: () => openPkgModal('uninstall'),
                             },
-                            '退出登录',
+                            '卸载本机客户端',
                           )
                         : null,
                     ),
-                  ),
-                  h(
-                    'div',
-                    { className: 'rd-subcard' },
-                    h('div', { style: { fontWeight: 600, fontSize: 12.5, marginBottom: 6 } }, '后台服务与托盘独立运行控制'),
-                    h(SwitchRow, {
-                      label: '独立系统托盘开机自启',
-                      desc: '写入 OS 原生自启项（Linux autostart / Windows Startup），DSH 不启动也能常驻托盘',
-                      checked: runtime.autostartTray,
-                      disabled: busy || !runtime.installed,
-                      onToggle: (val) => runRuntimeAction('set-autostart', { enabled: val }),
-                    }),
                     h(
                       'div',
-                      { className: 'rd-field', style: { marginTop: 10 } },
-                      h('label', { className: 'rd-label' }, '自定义客户端可执行文件路径（可选，留空自动探测）'),
-                      h('input', {
-                        className: 'rd-input rd-mono',
-                        value: binaryPath,
-                        onChange: (e) => setBinaryPath(e.target.value),
-                        placeholder: runtime.binaryPath || '/usr/bin/rustdesk 或 C:\\Program Files\\RustDesk\\rustdesk.exe',
+                      { className: 'rd-subcard' },
+                      h(SwitchRow, {
+                        label: '独立系统托盘开机自启',
+                        desc: '写入 OS 原生自启项（Linux autostart / Windows Startup），DSH 不启动也能常驻托盘',
+                        checked: runtime.autostartTray,
+                        disabled: busy || !runtime.installed,
+                        onToggle: (val) => runRuntimeAction('set-autostart', { enabled: val }),
                       }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-actions', style: { marginTop: 10 } },
                       h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'rd-btn rd-btn-xs rd-btn-primary',
-                          disabled: busy,
-                          onClick: savePluginSettings,
-                        },
-                        '保存路径设置',
+                        'div',
+                        { className: 'rd-field', style: { marginTop: 10 } },
+                        h('label', { className: 'rd-label' }, '自定义客户端可执行文件路径（可选，留空自动探测）'),
+                        h('input', {
+                          className: 'rd-input rd-mono',
+                          value: binaryPath,
+                          onChange: (e) => setBinaryPath(e.target.value),
+                          placeholder: runtime.binaryPath || '/usr/bin/rustdesk 或 C:\\Program Files\\RustDesk\\rustdesk.exe',
+                        }),
+                      ),
+                      h(
+                        'div',
+                        { className: 'rd-actions', style: { marginTop: 10 } },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'rd-btn rd-btn-xs',
+                            disabled: busy,
+                            onClick: savePluginSettings,
+                          },
+                          '保存路径设置',
+                        ),
                       ),
                     ),
                   ),
@@ -1468,13 +1775,26 @@ window.__ModuleLoader__.load({
                       h(
                         'div',
                         { className: 'rd-actions' },
+                        ((runtime.platform === 'win32' && item.id === 'windows') ||
+                          (runtime.platform !== 'win32' && item.id === 'linux'))
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rd-btn rd-btn-primary rd-btn-xs',
+                                disabled: busy,
+                                onClick: () => openPkgModal('reinstall'),
+                              },
+                              runtime.installed ? '本机重新安装' : '一键安装到本机',
+                            )
+                          : null,
                         h(
                           'a',
                           {
                             href: item.downloadUrl,
                             target: '_blank',
                             rel: 'noreferrer',
-                            className: 'rd-btn rd-btn-primary rd-btn-xs',
+                            className: `rd-btn ${((runtime.platform === 'win32' && item.id === 'windows') || (runtime.platform !== 'win32' && item.id === 'linux')) ? '' : 'rd-btn-primary '}rd-btn-xs`,
                           },
                           '下载安装包',
                         ),
@@ -1895,7 +2215,178 @@ window.__ModuleLoader__.load({
                 }),
               )
             : null,
+
+          // BOTTOM SECTION: Plugin Introduction & Architecture (插件介绍放于配置下方)
+          h(
+            'details',
+            { className: 'rd-intro-details' },
+            h(
+              'summary',
+              { className: 'rd-intro-summary' },
+              h('span', null, '关于「RustDesk 远程桌面」插件与架构说明'),
+              h('span', { className: 'rd-badge rd-badge-subtle' }, 'v1.5.5 · 点击展开/收起'),
+            ),
+            h(
+              'div',
+              { className: 'rd-intro-body' },
+              h(
+                'div',
+                { className: 'rd-intro-item' },
+                h('strong', null, '桌面端 ↔ DSH 双向共享登录鉴权'),
+                h('p', null, '共用本机 RustDesk 账号会话（RustDesk_local.toml 与后台服务 IPC）：在桌面端登录自动同步至 DSH，直接在 DSH 内登录或退出也实时同步桌面端，全程零服务端 Key 暴露。'),
+              ),
+              h(
+                'div',
+                { className: 'rd-intro-item' },
+                h('strong', null, '零启动拖累 · 与 DSH 生命周期解耦'),
+                h('p', null, '插件加载耗时 < 1ms，不额外起常驻子进程；Linux systemd / Windows 服务与系统托盘独立运行，DSH 启动、重载或退出均不影响后台远程桌面服务。'),
+              ),
+              h(
+                'div',
+                { className: 'rd-intro-item' },
+                h('strong', null, '插件内卸载 / 重新安装客户端'),
+                h('p', null, '支持在「配置与登录」或「客户端下载」直接一键卸载、升级或重新安装 Linux (.deb) / Windows 客户端，默认保留账号与配置目录。'),
+              ),
+              h(
+                'div',
+                { className: 'rd-intro-item' },
+                h('strong', null, '全平台客户端与多链路直连'),
+                h('p', null, '提供 Android / Linux / Windows 三端下载，支持绕过 TUN、局域网直连、UDP/TCP/IPv6/WebRTC 打洞及中继无缝回退与连接模式展示。'),
+              ),
+            ),
+          ),
         ),
+
+        // In-Plugin Client Reinstall / Uninstall Modal (Desktop Dialog -> Mobile Bottom Sheet)
+        pkgModal
+          ? h(
+              'div',
+              { className: 'rd-modal-mask', onClick: () => (!busy ? setPkgModal(null) : null) },
+              h(
+                'div',
+                { className: 'rd-modal', onClick: (e) => e.stopPropagation() },
+                h(
+                  'div',
+                  { className: 'rd-modal-head' },
+                  h(
+                    'div',
+                    null,
+                    h(
+                      'h3',
+                      { className: 'rd-card-title' },
+                      pkgModal === 'uninstall'
+                        ? '卸载本机 RustDesk 客户端'
+                        : (runtime.installed ? '重新安装 / 升级本机客户端' : '一键安装本机客户端'),
+                    ),
+                    h(
+                      'p',
+                      { className: 'rd-sub rd-mono' },
+                      `当前平台：${runtime.platform || '-'} / ${runtime.arch || '-'}`,
+                    ),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'rd-btn rd-btn-xs',
+                      disabled: busy,
+                      onClick: () => setPkgModal(null),
+                    },
+                    '关闭',
+                  ),
+                ),
+                h(
+                  'form',
+                  { className: 'rd-modal-body', onSubmit: handlePkgSubmit },
+                  pkgModal === 'reinstall'
+                    ? h(
+                        'div',
+                        { className: 'rd-field' },
+                        h('label', { className: 'rd-label' }, '自定义安装包地址（留空自动使用本机缓存或 GitHub Release）'),
+                        h('input', {
+                          className: 'rd-input rd-mono',
+                          value: pkgSourceUrl,
+                          onChange: (e) => setPkgSourceUrl(e.target.value),
+                          placeholder: runtime.platform === 'win32'
+                            ? 'https://.../rustdesk-1.5.5-windows-x64.zip'
+                            : 'https://.../rustdesk-1.5.5-linux-amd64.deb',
+                        }),
+                      )
+                    : null,
+                  h(
+                    'label',
+                    { className: 'rd-check-row' },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: pkgKeepConfig,
+                      disabled: busy,
+                      onChange: (e) => setPkgKeepConfig(e.target.checked),
+                    }),
+                    h(
+                      'span',
+                      null,
+                      pkgModal === 'uninstall'
+                        ? '保留账号与配置文件（推荐：后续重装自动恢复共享登录与设备 ID）'
+                        : '保留当前账号登录态与配置文件（升级/修复安装推荐勾选）',
+                    ),
+                  ),
+                  runtime.platform !== 'win32'
+                    ? h(
+                        'div',
+                        { className: 'rd-field' },
+                        h(
+                          'label',
+                          { className: 'rd-label' },
+                          pkgNeedSudo
+                            ? '本机 sudo 密码（必填：刚才免密/弹窗提权未通过）'
+                            : '本机 sudo 密码（可选：留空优先尝试免密 sudo 或桌面授权弹窗）',
+                        ),
+                        h('input', {
+                          type: 'password',
+                          className: 'rd-input',
+                          value: pkgSudoPass,
+                          disabled: busy,
+                          onChange: (e) => setPkgSudoPass(e.target.value),
+                          placeholder: '仅通过 stdin 一次性传递，绝不保存或打印',
+                        }),
+                      )
+                    : null,
+                  h(TerminalBox, {
+                    title: pkgModal === 'uninstall' ? 'client uninstall output' : 'client reinstall output',
+                    text: pkgLogs,
+                    emptyText: pkgModal === 'uninstall'
+                      ? '点击下方「确认卸载」停止并移除本机 RustDesk 客户端'
+                      : '点击下方「开始安装」下载/校验并安装本机客户端，同时启动独立后台服务与托盘',
+                  }),
+                  h(
+                    'div',
+                    { className: 'rd-modal-foot' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn',
+                        disabled: busy,
+                        onClick: () => setPkgModal(null),
+                      },
+                      '取消',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'submit',
+                        className: `rd-btn ${pkgModal === 'uninstall' ? 'rd-btn-danger' : 'rd-btn-primary'}`,
+                        disabled: busy,
+                      },
+                      busy
+                        ? '执行中...'
+                        : (pkgModal === 'uninstall' ? '确认卸载客户端' : '开始安装 / 重装'),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
 
         // Headless Exec Modal (Desktop Dialog -> Mobile Bottom Sheet)
         execModal

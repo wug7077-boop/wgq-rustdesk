@@ -290,6 +290,34 @@ export async function performRuntimeAction(action, {
     return { ok: true, message: '已打开本地 RustDesk 桌面客户端窗口' };
   }
 
+  if (action === 'reopen-gui') {
+    // Only refresh the interactive desktop GUI window so it reloads shared login state;
+    // NEVER touch `--service`, `--server`, or `--tray`.
+    if (platform === 'win32') {
+      await execAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name='rustdesk.exe'\" | Where-Object { $_.CommandLine -notmatch '--service|--tray|--server' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        ],
+        { timeout: 4000 },
+      );
+    } else {
+      await execAsync(
+        '/bin/sh',
+        [
+          '-c',
+          'for p in $(pgrep -x rustdesk 2>/dev/null); do cmd=$(tr "\\0" " " < "/proc/$p/cmdline" 2>/dev/null || true); case "$cmd" in *--service*|*--server*|*--tray*|*--cm*|*cli*) ;; *) kill "$p" 2>/dev/null || true ;; esac; done; sleep 0.4',
+        ],
+        { timeout: 4000 },
+      );
+    }
+    spawnDetached(binInfo.binary, []);
+    return { ok: true, message: '已刷新桌面端窗口以同步最新登录态（后台服务与托盘未中断）' };
+  }
+
   if (action === 'set-autostart') {
     const res = setTrayAutostart(Boolean(enabled), binInfo.binary, { platform, env, homedir });
     return {

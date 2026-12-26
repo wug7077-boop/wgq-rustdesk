@@ -3,7 +3,7 @@
   "version": "1.5.5",
   "private": false,
   "type": "module",
-  "description": "Zero-boot-cost DeepSeek Harness (DSH) Web plugin for wgq-rustdesk (Linux & Windows). Fully decoupled background service & tray, zero-key account configuration, and Android/Linux/Windows client downloads.",
+  "description": "RustDesk 远程桌面工作台（Linux / Windows）：与桌面端双向共享登录鉴权、插件内卸载与重装客户端、零启动拖累及三端安装包下载。",
   "license": "AGPL-3.0",
   "repository": {
     "type": "git",
@@ -15,14 +15,17 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
-    "lib/",
-    "README.md"
+    "icon.svg",
+    "locale/",
+    "lib/"
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs"

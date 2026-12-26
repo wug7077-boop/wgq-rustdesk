@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "RustDesk Remote Desktop",
+    "description": "Cross-platform remote desktop workbench (Linux & Windows) with bidirectional shared desktop auth, in-plugin client install/uninstall, and Android/Linux/Windows downloads."
+  }
+}
