@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">RemoteOps</string>
+    <string name="input_service_label">RemoteOps Input</string>
+    <string name="accessibility_service_description">Allow authorized same-account devices to send touch input while screen sharing is active</string>
+    <string name="foreground_service_special_use_subtype">Keeps the remote desktop host available for authorized same-account connections and foreground notifications without starting screen capture before user approval.</string>
+</resources>

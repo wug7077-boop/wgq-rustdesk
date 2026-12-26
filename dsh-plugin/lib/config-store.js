@@ -1,0 +1,282 @@
+/**
+ * Plugin configuration (`~/.dsh/rustdesk-plugin.json`) and cross-platform
+ * RustDesk local options (`RustDesk_local.toml` on Linux & Windows).
+ *
+ * All reads/writes are strictly on-demand (never executed during plugin boot).
+ * Zero-key security invariant: never reads, returns, or writes private/server keys.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const DEFAULT_REPO = 'wug7077-boop/wgq-rustdesk';
+export const DEFAULT_VERSION = '1.5.5';
+
+export const ALLOWED_CLIENT_OPTIONS = [
+  'enable-bypass-tun',
+  'enable-udp-punch',
+  'enable-tcp-punch',
+  'enable-ipv6-punch',
+  'enable-webrtc',
+  'enable-lan-discovery',
+  'allow-websocket',
+  'disable-udp',
+  'allow-insecure-tls-fallback',
+  'enable-hwcodec',
+  'theme',
+];
+
+export const BOOLEAN_CLIENT_OPTIONS = new Set([
+  'enable-bypass-tun',
+  'enable-udp-punch',
+  'enable-tcp-punch',
+  'enable-ipv6-punch',
+  'enable-webrtc',
+  'enable-lan-discovery',
+  'allow-websocket',
+  'disable-udp',
+  'allow-insecure-tls-fallback',
+  'enable-hwcodec',
+]);
+
+const DEFAULT_BOOL_TRUE = new Set([
+  'enable-bypass-tun',
+  'enable-udp-punch',
+  'enable-tcp-punch',
+  'enable-ipv6-punch',
+  'enable-webrtc',
+  'enable-lan-discovery',
+  'enable-hwcodec',
+]);
+
+export function resolveDshHome(env = process.env, homedir = os.homedir()) {
+  return env.DSH_HOME || path.join(homedir, '.dsh');
+}
+
+export function resolvePluginConfigPath(env = process.env, homedir = os.homedir()) {
+  return env.DSH_RUSTDESK_CONFIG || path.join(resolveDshHome(env, homedir), 'rustdesk-plugin.json');
+}
+
+export function resolveRustDeskConfigDir({
+  platform = process.platform,
+  env = process.env,
+  homedir = os.homedir(),
+} = {}) {
+  if (env.RUSTDESK_CONFIG_DIR) return env.RUSTDESK_CONFIG_DIR;
+  if (platform === 'win32') {
+    const appData = env.APPDATA || path.join(homedir, 'AppData', 'Roaming');
+    return path.join(appData, 'RustDesk', 'config');
+  }
+  if (platform === 'darwin') {
+    return path.join(homedir, 'Library', 'Preferences', 'com.carriez.RustDesk');
+  }
+  const xdg = env.XDG_CONFIG_HOME || path.join(homedir, '.config');
+  return path.join(xdg, 'rustdesk');
+}
+
+export function defaultPluginConfig() {
+  return {
+    binaryPath: '',
+    releaseRepo: DEFAULT_REPO,
+    releaseTag: 'latest',
+    downloads: {
+      android: '',
+      linux: '',
+      windows: '',
+    },
+  };
+}
+
+export function readPluginConfig(opts = {}) {
+  const file = resolvePluginConfigPath(opts.env, opts.homedir);
+  const defaults = defaultPluginConfig();
+  try {
+    if (!existsSync(file)) return defaults;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath.trim() : '',
+      releaseRepo: typeof parsed.releaseRepo === 'string' && parsed.releaseRepo.trim()
+        ? parsed.releaseRepo.trim()
+        : defaults.releaseRepo,
+      releaseTag: typeof parsed.releaseTag === 'string' && parsed.releaseTag.trim()
+        ? parsed.releaseTag.trim()
+        : defaults.releaseTag,
+      downloads: {
+        android: typeof parsed.downloads?.android === 'string' ? parsed.downloads.android.trim() : '',
+        linux: typeof parsed.downloads?.linux === 'string' ? parsed.downloads.linux.trim() : '',
+        windows: typeof parsed.downloads?.windows === 'string' ? parsed.downloads.windows.trim() : '',
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function writePluginConfig(patch, opts = {}) {
+  const file = resolvePluginConfigPath(opts.env, opts.homedir);
+  const current = readPluginConfig(opts);
+  const next = {
+    binaryPath: patch.binaryPath !== undefined ? String(patch.binaryPath || '').trim() : current.binaryPath,
+    releaseRepo: patch.releaseRepo !== undefined && String(patch.releaseRepo).trim()
+      ? String(patch.releaseRepo).trim()
+      : current.releaseRepo,
+    releaseTag: patch.releaseTag !== undefined && String(patch.releaseTag).trim()
+      ? String(patch.releaseTag).trim()
+      : current.releaseTag,
+    downloads: {
+      android: patch.downloads?.android !== undefined
+        ? String(patch.downloads.android || '').trim()
+        : current.downloads.android,
+      linux: patch.downloads?.linux !== undefined
+        ? String(patch.downloads.linux || '').trim()
+        : current.downloads.linux,
+      windows: patch.downloads?.windows !== undefined
+        ? String(patch.downloads.windows || '').trim()
+        : current.downloads.windows,
+    },
+  };
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmp, file);
+  return next;
+}
+
+/**
+ * Parse `[options]` key/value pairs from RustDesk TOML (`RustDesk_local.toml`).
+ */
+export function parseTomlOptions(rawText) {
+  const options = {};
+  if (!rawText) return options;
+  let inOptions = false;
+  for (const line of String(rawText).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const sec = trimmed.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      inOptions = sec[1].trim() === 'options';
+      continue;
+    }
+    if (!inOptions) continue;
+    const kv = trimmed.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    let val = kv[2].trim();
+    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
+      val = val.slice(1, -1);
+    }
+    options[key] = val;
+  }
+  return options;
+}
+
+/**
+ * Update specific keys under `[options]` while preserving all other sections and keys.
+ */
+export function upsertTomlOptions(rawText, updates) {
+  const lines = rawText ? String(rawText).split(/\r?\n/) : [];
+  const pending = new Map();
+  for (const [k, v] of Object.entries(updates)) {
+    const safeVal = String(v ?? '').replace(/'/g, '');
+    pending.set(k, safeVal);
+  }
+
+  let inOptions = false;
+  let sawOptionsSection = false;
+  let optionsEndIdx = lines.length;
+  const out = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const sec = trimmed.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      if (inOptions && pending.size > 0) {
+        for (const [k, v] of pending.entries()) {
+          out.push(`${k} = '${v}'`);
+        }
+        pending.clear();
+      }
+      inOptions = sec[1].trim() === 'options';
+      if (inOptions) sawOptionsSection = true;
+      out.push(line);
+      continue;
+    }
+
+    if (inOptions) {
+      const kv = trimmed.match(/^([A-Za-z0-9_.-]+)\s*=/);
+      if (kv && pending.has(kv[1])) {
+        const key = kv[1];
+        out.push(`${key} = '${pending.get(key)}'`);
+        pending.delete(key);
+        optionsEndIdx = out.length;
+        continue;
+      }
+      optionsEndIdx = out.length + 1;
+    }
+    out.push(line);
+  }
+
+  if (pending.size > 0) {
+    if (!sawOptionsSection) {
+      if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('');
+      out.push('[options]');
+      for (const [k, v] of pending.entries()) {
+        out.push(`${k} = '${v}'`);
+      }
+    } else {
+      const additions = [...pending.entries()].map(([k, v]) => `${k} = '${v}'`);
+      out.splice(optionsEndIdx, 0, ...additions);
+    }
+  }
+
+  const joined = out.join('\n').replace(/\n*$/, '\n');
+  return joined;
+}
+
+export function optionToBool(key, rawValue) {
+  if (rawValue === 'Y') return true;
+  if (rawValue === 'N') return false;
+  return DEFAULT_BOOL_TRUE.has(key);
+}
+
+export function readClientOptions(opts = {}) {
+  const dir = resolveRustDeskConfigDir(opts);
+  const localPath = path.join(dir, 'RustDesk_local.toml');
+  const raw = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
+  const parsed = parseTomlOptions(raw);
+  const result = {};
+  for (const key of ALLOWED_CLIENT_OPTIONS) {
+    if (BOOLEAN_CLIENT_OPTIONS.has(key)) {
+      result[key] = optionToBool(key, parsed[key]);
+    } else {
+      result[key] = parsed[key] || 'system';
+    }
+  }
+  return { configDir: dir, localTomlPath: localPath, options: result };
+}
+
+export function writeClientOptions(updates, opts = {}) {
+  const dir = resolveRustDeskConfigDir(opts);
+  const localPath = path.join(dir, 'RustDesk_local.toml');
+  mkdirSync(dir, { recursive: true });
+  const existing = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
+  const normalized = {};
+  for (const [key, value] of Object.entries(updates || {})) {
+    if (!ALLOWED_CLIENT_OPTIONS.includes(key)) continue;
+    if (BOOLEAN_CLIENT_OPTIONS.has(key)) {
+      normalized[key] = value ? 'Y' : 'N';
+    } else if (key === 'theme') {
+      const allowed = new Set(['light', 'dark', 'system']);
+      normalized[key] = allowed.has(String(value)) ? String(value) : 'system';
+    }
+  }
+  if (Object.keys(normalized).length > 0) {
+    const nextText = upsertTomlOptions(existing, normalized);
+    const tmp = `${localPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, nextText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, localPath);
+  }
+  return readClientOptions(opts);
+}

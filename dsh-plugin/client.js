@@ -1,0 +1,1990 @@
+/**
+ * @wgq/dsh-rustdesk — DSH Web Client half (lazy-CJS, zero external dependencies).
+ *
+ * - Styled natively with `@wgq/workbench-ui` tokens + automatic `--dsw-alias-*` DSH host bridge.
+ * - Zero boot overhead: CSS & API requests only execute when the user opens the panel.
+ * - Full client configuration inside DSH Web + Android / Linux / Windows download center.
+ */
+window.__ModuleLoader__.load({
+  id: '@wgq/dsh-rustdesk',
+  factory: (require) => {
+    const React = require('react');
+    const { useCallback, useEffect, useMemo, useState } = React;
+    const h = React.createElement;
+
+    const PANEL_KEY = 'wgq-rustdesk';
+    const PANEL_LABEL = '远程桌面';
+    const STYLE_ID = 'wgq-rustdesk-workbench-css';
+    const API_BASE = '/rustdesk/api';
+
+    /* @workbench-css */
+    const CSS = `
+:root {
+  --wb-raw-bg: #f6f7f9;
+  --wb-raw-surface-1: #ffffff;
+  --wb-raw-surface-2: #eef1f6;
+  --wb-raw-input: #ffffff;
+  --wb-raw-border-1: rgba(15, 23, 42, 0.11);
+  --wb-raw-border-2: rgba(15, 23, 42, 0.2);
+  --wb-raw-border-3: rgba(15, 23, 42, 0.3);
+  --wb-raw-text-1: #181d27;
+  --wb-raw-text-2: #5c667a;
+  --wb-raw-text-3: #7b869c;
+  --wb-raw-brand: #2563eb;
+  --wb-raw-brand-hover: #1d4ed8;
+  --wb-raw-brand-fg: #ffffff;
+  --wb-raw-brand-soft: rgba(37, 99, 235, 0.13);
+  --wb-raw-ok: #16a34a;
+  --wb-raw-ok-soft: rgba(22, 163, 74, 0.13);
+  --wb-raw-warn: #d97706;
+  --wb-raw-warn-soft: rgba(217, 119, 6, 0.14);
+  --wb-raw-err: #dc2626;
+  --wb-raw-err-soft: rgba(220, 38, 38, 0.12);
+  --wb-raw-purple: #7c3aed;
+  --wb-raw-purple-soft: rgba(124, 58, 237, 0.13);
+  --wb-raw-hover: rgba(15, 23, 42, 0.045);
+  --wb-raw-hover-danger: rgba(220, 38, 38, 0.1);
+  --wb-raw-focus: rgba(37, 99, 235, 0.24);
+  --wb-raw-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.07);
+  --wb-raw-shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.22);
+
+  --wb-term-bg: #0d1117;
+  --wb-term-bar: #161b22;
+  --wb-term-border: rgba(148, 163, 184, 0.22);
+  --wb-term-fg: #dbe7f3;
+  --wb-term-muted: #94a3b8;
+  --wb-term-dot-r: #f87171;
+  --wb-term-dot-y: #fbbf24;
+  --wb-term-dot-g: #34d399;
+
+  --wb-bg: var(--dsw-alias-bg-base, var(--wb-raw-bg));
+  --wb-surface-1: var(--dsw-alias-bg-layer-1, var(--wb-raw-surface-1));
+  --wb-surface-2: var(--dsw-alias-bg-layer-2, var(--wb-raw-surface-2));
+  --wb-card-bg: var(--dsw-alias-settings-card-fill, var(--wb-surface-1));
+  --wb-card-border: var(--dsw-alias-settings-card-stroke, var(--wb-border-1));
+  --wb-input-bg: var(--dsw-alias-bg-base, var(--wb-raw-input));
+  --wb-border-1: var(--dsw-alias-border-l1, var(--wb-raw-border-1));
+  --wb-border-2: var(--dsw-alias-border-l2, var(--wb-raw-border-2));
+  --wb-border-3: var(--dsw-alias-border-l3, var(--wb-raw-border-3));
+  --wb-text-1: var(--dsw-alias-label-primary, var(--wb-raw-text-1));
+  --wb-text-2: var(--dsw-alias-label-secondary, var(--wb-raw-text-2));
+  --wb-text-3: var(--dsw-alias-label-tertiary, var(--wb-raw-text-3));
+  --wb-brand: var(--dsw-alias-brand-primary, var(--wb-raw-brand));
+  --wb-btn-primary: var(--dsw-alias-button-primary-fill, var(--wb-brand));
+  --wb-btn-primary-hover: var(--dsw-alias-button-primary-hover, var(--wb-raw-brand-hover));
+  --wb-btn-primary-fg: var(--dsw-alias-label-primary-foreground, var(--wb-raw-brand-fg));
+  --wb-brand-soft: var(--wb-raw-brand-soft);
+  --wb-ok: var(--dsw-alias-state-success-primary, var(--wb-raw-ok));
+  --wb-ok-soft: var(--wb-raw-ok-soft);
+  --wb-warn: var(--dsw-alias-state-warn-primary, var(--wb-raw-warn));
+  --wb-warn-soft: var(--wb-raw-warn-soft);
+  --wb-err: var(--dsw-alias-state-error-primary, var(--wb-raw-err));
+  --wb-err-soft: var(--wb-raw-err-soft);
+  --wb-purple: var(--wb-raw-purple);
+  --wb-purple-soft: var(--wb-raw-purple-soft);
+  --wb-hover: var(--dsw-alias-interactive-bg-hover, var(--wb-raw-hover));
+  --wb-hover-danger: var(--dsw-alias-interactive-bg-hover-danger, var(--wb-raw-hover-danger));
+  --wb-focus-ring: var(--dsw-focus-ring-color, var(--wb-raw-focus));
+  --wb-elevation: var(--dsw-elevation-prominent, var(--wb-raw-shadow-lg));
+  --wb-elevation-stroke: var(--dsw-elevation-stroke-color, var(--wb-border-2));
+  --wb-shadow-sm: var(--wb-raw-shadow-sm);
+  --wb-mask-bg: rgba(15, 23, 42, 0.52);
+  --wb-mono: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  --wb-radius-xs: var(--dsw-radius-xs, 7px);
+  --wb-radius-sm: var(--dsw-radius-sm, 8px);
+  --wb-radius-md: var(--dsw-radius-md, 10px);
+  --wb-radius-lg: var(--dsw-radius-lg, 14px);
+  --wb-radius-xl: var(--dsw-radius-xl, 16px);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --wb-raw-bg: #0f1218;
+    --wb-raw-surface-1: #171c27;
+    --wb-raw-surface-2: #202635;
+    --wb-raw-input: #11151e;
+    --wb-raw-border-1: rgba(148, 163, 184, 0.17);
+    --wb-raw-border-2: rgba(148, 163, 184, 0.3);
+    --wb-raw-border-3: rgba(148, 163, 184, 0.42);
+    --wb-raw-text-1: #e7ecf5;
+    --wb-raw-text-2: #94a0b8;
+    --wb-raw-text-3: #79859e;
+    --wb-raw-brand: #4f8cff;
+    --wb-raw-brand-hover: #3b7bff;
+    --wb-raw-brand-soft: rgba(79, 140, 255, 0.17);
+    --wb-raw-ok: #22c55e;
+    --wb-raw-ok-soft: rgba(34, 197, 94, 0.16);
+    --wb-raw-warn: #f59e0b;
+    --wb-raw-warn-soft: rgba(245, 158, 11, 0.16);
+    --wb-raw-err: #f87171;
+    --wb-raw-err-soft: rgba(239, 68, 68, 0.16);
+    --wb-raw-purple: #a78bfa;
+    --wb-raw-purple-soft: rgba(139, 92, 246, 0.18);
+    --wb-raw-hover: rgba(255, 255, 255, 0.055);
+    --wb-raw-hover-danger: rgba(239, 68, 68, 0.14);
+    --wb-raw-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+    --wb-raw-shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
+  }
+}
+
+.rd-shell {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  background: var(--wb-bg);
+  color: var(--wb-text-1);
+  font-size: 13px;
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+.rd-main {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 18px 20px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-sizing: border-box;
+}
+.rd-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.rd-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rd-title { font-size: 18px; font-weight: 700; color: var(--wb-text-1); margin: 0; letter-spacing: -0.01em; }
+.rd-sub { font-size: 12px; color: var(--wb-text-2); margin: 0; }
+.rd-mono { font-family: var(--wb-mono); font-variant-numeric: tabular-nums; }
+.rd-muted { color: var(--wb-text-2); }
+.rd-subtle { color: var(--wb-text-3); }
+.rd-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rd-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.rd-stack { display: flex; flex-direction: column; gap: 12px; }
+.rd-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+@keyframes rd-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--wb-ok-soft); }
+  60% { box-shadow: 0 0 0 5px transparent; }
+}
+.rd-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+.rd-dot-ok { background: var(--wb-ok); }
+.rd-dot-warn { background: var(--wb-warn); }
+.rd-dot-err { background: var(--wb-err); }
+.rd-dot-info { background: var(--wb-brand); }
+.rd-dot-subtle { background: var(--wb-text-3); }
+.rd-dot-pulse { animation: rd-pulse 2.2s ease-in-out infinite; }
+
+.rd-hero-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 780px) { .rd-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } }
+.rd-hero-card {
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-md);
+  padding: 12px 14px;
+  background: var(--wb-card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.rd-hero-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.rd-hero-label { font-size: 12px; color: var(--wb-text-2); font-weight: 500; }
+.rd-hero-val { font-size: 16.5px; font-weight: 700; color: var(--wb-text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rd-hero-sub { font-size: 11.5px; color: var(--wb-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.rd-seg-tabs {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--wb-radius-md);
+  background: var(--wb-surface-2);
+  border: 1px solid var(--wb-border-1);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.rd-seg-tabs::-webkit-scrollbar { display: none; }
+.rd-seg-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: var(--wb-radius-xs);
+  background: transparent;
+  color: var(--wb-text-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.rd-seg-tab:hover { color: var(--wb-text-1); }
+.rd-seg-tab-active {
+  background: var(--wb-surface-1);
+  color: var(--wb-text-1);
+  font-weight: 600;
+  border-color: var(--wb-border-1);
+  box-shadow: var(--wb-shadow-sm);
+}
+.rd-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--wb-surface-2);
+  color: var(--wb-text-2);
+}
+.rd-seg-tab-active .rd-pill { background: var(--wb-brand-soft); color: var(--wb-brand); }
+
+.rd-card {
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-lg);
+  padding: 15px 16px;
+  background: var(--wb-card-bg);
+}
+.rd-subcard {
+  border: 1px solid var(--wb-border-1);
+  border-radius: var(--wb-radius-md);
+  padding: 12px 14px;
+  background: var(--wb-bg);
+}
+.rd-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.rd-card-title { font-size: 14.5px; font-weight: 700; color: var(--wb-text-1); margin: 0; }
+.rd-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.rd-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 780px) { .rd-grid-2, .rd-grid-3 { grid-template-columns: 1fr; } }
+
+.rd-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--wb-border-1);
+  border-radius: var(--wb-radius-md);
+  background: var(--wb-card-bg);
+  flex-wrap: wrap;
+}
+.rd-device-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.rd-device-name { font-size: 14px; font-weight: 600; color: var(--wb-text-1); }
+.rd-device-meta { font-size: 12px; color: var(--wb-text-2); font-family: var(--wb-mono); word-break: break-all; }
+
+.rd-filter-pill {
+  appearance: none;
+  border: 1px solid var(--wb-border-1);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--wb-text-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.rd-filter-pill-active {
+  border-color: var(--wb-brand);
+  background: var(--wb-brand-soft);
+  color: var(--wb-brand);
+  font-weight: 600;
+}
+
+.rd-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.rd-badge-ok { background: var(--wb-ok-soft); color: var(--wb-ok); }
+.rd-badge-info { background: var(--wb-brand-soft); color: var(--wb-brand); }
+.rd-badge-warn { background: var(--wb-warn-soft); color: var(--wb-warn); }
+.rd-badge-err { background: var(--wb-err-soft); color: var(--wb-err); }
+.rd-badge-purple { background: var(--wb-purple-soft); color: var(--wb-purple); }
+.rd-badge-subtle { background: var(--wb-surface-2); color: var(--wb-text-2); }
+
+.rd-alert { padding: 10px 13px; border-radius: var(--wb-radius-sm); font-size: 12.5px; border: 1px solid var(--wb-border-1); background: var(--wb-surface-2); color: var(--wb-text-1); }
+.rd-alert-ok { background: var(--wb-ok-soft); border-color: var(--wb-ok); color: var(--wb-text-1); }
+.rd-alert-warn { background: var(--wb-warn-soft); border-color: var(--wb-warn); color: var(--wb-text-1); }
+.rd-alert-err { background: var(--wb-err-soft); border-color: var(--wb-err); color: var(--wb-err); }
+
+.rd-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.rd-label { font-size: 12px; font-weight: 500; color: var(--wb-text-2); }
+.rd-input, .rd-select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--wb-border-2);
+  border-radius: var(--wb-radius-sm);
+  background: var(--wb-input-bg);
+  color: var(--wb-text-1);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  outline: none;
+}
+.rd-input:focus, .rd-select:focus {
+  border-color: var(--wb-brand);
+  box-shadow: 0 0 0 2px var(--wb-focus-ring);
+}
+
+.rd-btn {
+  appearance: none;
+  border: 1px solid var(--wb-border-2);
+  border-radius: var(--wb-radius-sm);
+  background: var(--wb-surface-1);
+  color: var(--wb-text-1);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 12px;
+  cursor: pointer;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+.rd-btn:hover:not(:disabled) { border-color: var(--wb-border-3); background: var(--wb-hover); }
+.rd-btn:disabled { opacity: 0.48; cursor: default; }
+.rd-btn-xs { padding: 4px 10px; font-size: 12px; border-radius: var(--wb-radius-xs); }
+.rd-btn-primary { background: var(--wb-btn-primary); border-color: transparent; color: var(--wb-btn-primary-fg); }
+.rd-btn-primary:hover:not(:disabled) { background: var(--wb-btn-primary-hover); border-color: transparent; color: var(--wb-btn-primary-fg); }
+.rd-btn-danger { border-color: var(--wb-err); color: var(--wb-err); background: transparent; }
+.rd-btn-danger:hover:not(:disabled) { background: var(--wb-hover-danger); }
+
+.rd-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--wb-border-1);
+}
+.rd-switch-row:last-child { border-bottom: 0; }
+.rd-switch {
+  appearance: none;
+  border: 0;
+  padding: 2px;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--wb-border-3);
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  transition: background 0.16s ease;
+}
+.rd-switch-on { background: var(--wb-btn-primary); }
+.rd-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--wb-btn-primary-fg);
+  transform: translateX(0);
+  transition: transform 0.16s ease;
+}
+.rd-switch-on .rd-switch-thumb { transform: translateX(14px); }
+
+.rd-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--wb-border-1); border-radius: var(--wb-radius-md); }
+.rd-table { width: 100%; border-collapse: collapse; font-size: 12.2px; }
+.rd-table th, .rd-table td { text-align: left; padding: 8px 11px; border-bottom: 1px solid var(--wb-border-1); }
+.rd-table th { color: var(--wb-text-2); font-weight: 600; font-size: 11.5px; white-space: nowrap; background: var(--wb-surface-2); }
+.rd-table tr:last-child td { border-bottom: 0; }
+
+.rd-term { border-radius: var(--wb-radius-md); overflow: hidden; border: 1px solid var(--wb-term-border); background: var(--wb-term-bg); color: var(--wb-term-fg); }
+.rd-term-bar { display: flex; align-items: center; justify-content: space-between; padding: 7px 11px; background: var(--wb-term-bar); border-bottom: 1px solid var(--wb-term-border); }
+.rd-term-dots { display: inline-flex; gap: 5px; }
+.rd-term-dot-r, .rd-term-dot-y, .rd-term-dot-g { width: 8px; height: 8px; border-radius: 999px; display: inline-block; opacity: 0.8; }
+.rd-term-dot-r { background: var(--wb-term-dot-r); }
+.rd-term-dot-y { background: var(--wb-term-dot-y); }
+.rd-term-dot-g { background: var(--wb-term-dot-g); }
+.rd-term-title { font-size: 11.5px; color: var(--wb-term-muted); font-family: var(--wb-mono); }
+.rd-term-body { margin: 0; padding: 11px 13px; font-family: var(--wb-mono); font-size: 12px; line-height: 1.55; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-all; color: var(--wb-term-fg); }
+
+.rd-dl-card {
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-lg);
+  padding: 15px 16px;
+  background: var(--wb-card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rd-dl-url {
+  font-family: var(--wb-mono);
+  font-size: 11px;
+  color: var(--wb-text-2);
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-border-1);
+  border-radius: var(--wb-radius-xs);
+  padding: 6px 8px;
+  word-break: break-all;
+}
+
+.rd-modal-mask { position: fixed; inset: 0; z-index: 9999; background: var(--wb-mask-bg); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.rd-modal { width: min(100%, 560px); max-height: 88vh; overflow: auto; border-radius: var(--wb-radius-xl); border: 1px solid var(--wb-elevation-stroke); background: var(--wb-surface-1); color: var(--wb-text-1); box-shadow: var(--wb-elevation); }
+.rd-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--wb-border-1); }
+.rd-modal-body { padding: 15px 18px 18px; display: flex; flex-direction: column; gap: 12px; }
+.rd-modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--wb-border-1); }
+
+@media (max-width: 640px) {
+  .rd-main { padding: 12px 12px 44px; gap: 11px; }
+  .rd-card, .rd-dl-card { padding: 12px 13px; border-radius: var(--wb-radius-md); }
+  .rd-btn { min-height: 36px; }
+  .rd-modal-mask { align-items: flex-end; padding: 0; }
+  .rd-modal { width: 100%; max-height: 90dvh; border-radius: 16px 16px 0 0; border-bottom: 0; border-left: 0; border-right: 0; }
+  .rd-modal-body { padding: 13px 15px calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .rd-modal-foot { flex-direction: column-reverse; align-items: stretch; }
+  .rd-modal-foot .rd-btn { width: 100%; }
+}
+@media (max-width: 640px) and (pointer: coarse) {
+  .rd-input, .rd-select { font-size: 16px; }
+}
+`;
+
+    function ensureStyleInjected() {
+      if (typeof document === 'undefined') return;
+      if (document.getElementById(STYLE_ID)) return;
+      const el = document.createElement('style');
+      el.id = STYLE_ID;
+      el.textContent = CSS;
+      document.head.appendChild(el);
+    }
+
+    function formatId(raw) {
+      const s = String(raw || '').replace(/\s+/g, '');
+      if (!s) return '-';
+      if (!/^\d+$/.test(s) || s.length <= 6) return s;
+      return s.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    }
+
+    function formatSize(bytes) {
+      if (!bytes || bytes <= 0) return '';
+      const mb = bytes / (1024 * 1024);
+      return `${mb.toFixed(1)} MB`;
+    }
+
+    function cleanIp(raw) {
+      return String(raw || '').replace(/^::ffff:/i, '').trim();
+    }
+
+    async function apiFetch(path, opts) {
+      const res = await fetch(`${API_BASE}${path}`, {
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', ...(opts?.headers || {}) },
+        ...opts,
+      });
+      let data = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok || (data && data.ok === false)) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      return data || { ok: true };
+    }
+
+    function RustDeskIcon(props) {
+      const size = props && props.size ? props.size : 16;
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 24 24',
+          width: size,
+          height: size,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          style: { display: 'block' },
+        },
+        h('rect', { x: 2.5, y: 3.5, width: 19, height: 13, rx: 2.2 }),
+        h('path', { d: 'M8 20.5h8M12 16.5v4' }),
+        h('circle', { cx: 12, cy: 10, r: 2.2 }),
+      );
+    }
+
+    function SwitchRow({ label, desc, checked, disabled, onToggle }) {
+      return h(
+        'div',
+        { className: 'rd-switch-row' },
+        h(
+          'div',
+          { style: { minWidth: 0 } },
+          h('div', { style: { fontWeight: 600, fontSize: 13 } }, label),
+          desc ? h('div', { className: 'rd-muted', style: { fontSize: 11.5 } }, desc) : null,
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': Boolean(checked),
+            disabled: Boolean(disabled),
+            className: `rd-switch${checked ? ' rd-switch-on' : ''}`,
+            onClick: () => onToggle(!checked),
+          },
+          h('span', { className: 'rd-switch-thumb' }),
+        ),
+      );
+    }
+
+    function TerminalBox({ title, text, emptyText }) {
+      return h(
+        'div',
+        { className: 'rd-term' },
+        h(
+          'div',
+          { className: 'rd-term-bar' },
+          h(
+            'span',
+            { className: 'rd-term-dots' },
+            h('i', { className: 'rd-term-dot-r' }),
+            h('i', { className: 'rd-term-dot-y' }),
+            h('i', { className: 'rd-term-dot-g' }),
+          ),
+          h('span', { className: 'rd-term-title' }, title || 'output'),
+        ),
+        h('pre', { className: 'rd-term-body' }, text || emptyText || '暂无输出'),
+      );
+    }
+
+    function RustDeskWorkbenchPanel() {
+      const [tab, setTab] = useState('devices');
+      const [loading, setLoading] = useState(true);
+      const [busy, setBusy] = useState(false);
+      const [notice, setNotice] = useState(null);
+      const [overview, setOverview] = useState(null);
+      const [devices, setDevices] = useState([]);
+      const [filter, setFilter] = useState('all');
+      const [search, setSearch] = useState('');
+
+      // Login form
+      const [loginServer, setLoginServer] = useState('');
+      const [loginUser, setLoginUser] = useState('');
+      const [loginPass, setLoginPass] = useState('');
+
+      // Plugin / download config form
+      const [binaryPath, setBinaryPath] = useState('');
+      const [releaseRepo, setReleaseRepo] = useState('');
+      const [dlAndroid, setDlAndroid] = useState('');
+      const [dlLinux, setDlLinux] = useState('');
+      const [dlWindows, setDlWindows] = useState('');
+
+      // Headless exec modal
+      const [execModal, setExecModal] = useState(null);
+      const [execCmd, setExecCmd] = useState('uname -a');
+      const [execOutput, setExecOutput] = useState('');
+
+      // SSH deploy form
+      const [sshHost, setSshHost] = useState('');
+      const [sshPort, setSshPort] = useState('22');
+      const [sshUser, setSshUser] = useState('root');
+      const [sshPass, setSshPass] = useState('');
+      const [sshKey, setSshKey] = useState('');
+      const [sshRegAccount, setSshRegAccount] = useState('admin');
+      const [sshRegPass, setSshRegPass] = useState('');
+      const [sshRegRole, setSshRegRole] = useState('admin');
+      const [sshOutput, setSshOutput] = useState('');
+
+      // Admin state
+      const [adminData, setAdminData] = useState(null);
+      const [adminLogs, setAdminLogs] = useState([]);
+      const [logService, setLogService] = useState('hbbs');
+
+      const showNotice = useCallback((type, text) => {
+        setNotice({ type, text });
+      }, []);
+
+      const refreshAll = useCallback(async () => {
+        setLoading(true);
+        try {
+          const ov = await apiFetch('/overview');
+          setOverview(ov);
+          if (ov.session?.server && !loginServer) setLoginServer(ov.session.server);
+          if (ov.session?.username && !loginUser) setLoginUser(ov.session.username);
+          setBinaryPath(ov.pluginConfig?.binaryPath || '');
+          setReleaseRepo(ov.pluginConfig?.releaseRepo || '');
+          setDlAndroid(ov.pluginConfig?.downloads?.android || '');
+          setDlLinux(ov.pluginConfig?.downloads?.linux || '');
+          setDlWindows(ov.pluginConfig?.downloads?.windows || '');
+
+          if (ov.session?.logged_in) {
+            try {
+              const devRes = await apiFetch('/devices');
+              setDevices(devRes.devices || []);
+            } catch {
+              setDevices([]);
+            }
+          } else {
+            setDevices([]);
+          }
+        } catch (err) {
+          showNotice('err', `加载失败: ${err.message}`);
+        } finally {
+          setLoading(false);
+        }
+      }, [loginServer, loginUser, showNotice]);
+
+      const loadAdmin = useCallback(async () => {
+        try {
+          const [ov, logs] = await Promise.all([
+            apiFetch('/admin/overview'),
+            apiFetch(`/admin/logs?service=${encodeURIComponent(logService)}&lines=120`),
+          ]);
+          setAdminData(ov);
+          setAdminLogs(logs.lines || []);
+        } catch (err) {
+          showNotice('err', `加载运维信息失败: ${err.message}`);
+        }
+      }, [logService, showNotice]);
+
+      useEffect(() => {
+        ensureStyleInjected();
+        refreshAll();
+      }, []);
+
+      useEffect(() => {
+        if (tab === 'admin' && overview?.session?.is_admin) {
+          loadAdmin();
+        }
+      }, [tab, overview?.session?.is_admin, loadAdmin]);
+
+      const runtime = overview?.runtime || {};
+      const session = overview?.session || {};
+      const clientOptions = overview?.clientOptions || {};
+      const downloads = overview?.downloads || { items: [] };
+      const onlineCount = useMemo(() => devices.filter((d) => d.online).length, [devices]);
+      const filteredDevices = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return devices.filter((d) => {
+          if (filter === 'online' && !d.online) return false;
+          if (filter === 'offline' && d.online) return false;
+          if (!q) return true;
+          return (
+            String(d.hostname || '').toLowerCase().includes(q) ||
+            String(d.device_id || '').toLowerCase().includes(q) ||
+            String(d.os || '').toLowerCase().includes(q) ||
+            cleanIp(d.last_ip).toLowerCase().includes(q)
+          );
+        });
+      }, [devices, filter, search]);
+
+      const copyText = (text, label) => {
+        if (!text) return;
+        navigator.clipboard?.writeText(String(text)).then(
+          () => showNotice('ok', `已复制${label}`),
+          () => showNotice('warn', '浏览器未授予剪贴板权限'),
+        );
+      };
+
+      const runRuntimeAction = async (action, extra = {}) => {
+        setBusy(true);
+        try {
+          const res = await apiFetch('/runtime', {
+            method: 'POST',
+            body: JSON.stringify({ action, ...extra }),
+          });
+          showNotice('ok', res.message || '操作已完成');
+          await refreshAll();
+        } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const toggleClientOption = async (key, value) => {
+        setBusy(true);
+        try {
+          const res = await apiFetch('/config', {
+            method: 'PATCH',
+            body: JSON.stringify({ clientOptions: { [key]: value } }),
+          });
+          setOverview((prev) => (prev ? { ...prev, clientOptions: res.clientOptions } : prev));
+          showNotice('ok', `已保存客户端配置 ${key}`);
+        } catch (err) {
+          showNotice('err', `保存失败: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const savePluginSettings = async () => {
+        setBusy(true);
+        try {
+          const res = await apiFetch('/config', {
+            method: 'PATCH',
+            body: JSON.stringify({
+              pluginConfig: {
+                binaryPath,
+                releaseRepo,
+                downloads: { android: dlAndroid, linux: dlLinux, windows: dlWindows },
+              },
+            }),
+          });
+          setOverview((prev) => (prev ? { ...prev, pluginConfig: res.pluginConfig, downloads: res.downloads } : prev));
+          showNotice('ok', '插件与三端下载配置已保存');
+        } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleLogin = async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        try {
+          await apiFetch('/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({ server: loginServer, username: loginUser, password: loginPass }),
+          });
+          setLoginPass('');
+          showNotice('ok', '账号登录成功，设备列表与服务端配置已自动同步（全程零 Key）');
+          await refreshAll();
+        } catch (err) {
+          showNotice('err', `登录失败: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleLogout = async () => {
+        setBusy(true);
+        try {
+          await apiFetch('/auth/logout', { method: 'POST' });
+          showNotice('ok', '已退出当前账号会话');
+          await refreshAll();
+        } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleConnect = async (deviceId, mode) => {
+        setBusy(true);
+        try {
+          await apiFetch('/devices/connect', {
+            method: 'POST',
+            body: JSON.stringify({ target: deviceId, mode }),
+          });
+          showNotice('ok', `已拉起本地客户端连接 ${formatId(deviceId)} (${mode})`);
+        } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleUnbind = async (deviceId) => {
+        if (!window.confirm(`确定从当前账号解绑设备 ${formatId(deviceId)} 吗？`)) return;
+        setBusy(true);
+        try {
+          await apiFetch('/devices/unbind', {
+            method: 'POST',
+            body: JSON.stringify({ target: deviceId }),
+          });
+          showNotice('ok', `已解绑设备 ${formatId(deviceId)}`);
+          await refreshAll();
+        } catch (err) {
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleExec = async () => {
+        if (!execModal) return;
+        setBusy(true);
+        setExecOutput('执行中...');
+        try {
+          const res = await apiFetch('/devices/exec', {
+            method: 'POST',
+            body: JSON.stringify({ target: execModal.device_id, command: execCmd, timeout: 30 }),
+          });
+          setExecOutput(
+            res.data?.stdout || res.stdout || res.stderr || JSON.stringify(res.data || res, null, 2),
+          );
+        } catch (err) {
+          setExecOutput(`ERROR: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleSshAction = async (kind) => {
+        setBusy(true);
+        setSshOutput(`正在执行 SSH ${kind}...`);
+        try {
+          const payload = {
+            host: sshHost,
+            port: Number(sshPort) || 22,
+            user: sshUser || 'root',
+            password: sshPass,
+            keyPath: sshKey,
+          };
+          if (kind === 'register') {
+            payload.account = sshRegAccount;
+            payload.accountPassword = sshRegPass;
+            payload.role = sshRegRole;
+          }
+          const res = await apiFetch(`/ssh/${kind}`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          setSshOutput(JSON.stringify(res.data || res, null, 2));
+          if (kind === 'register') setSshRegPass('');
+          showNotice('ok', `SSH ${kind} 已完成（零 Key 策略）`);
+        } catch (err) {
+          setSshOutput(`ERROR: ${err.message}`);
+          showNotice('err', err.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const tabs = [
+        { id: 'devices', label: '设备与运行', badge: session.logged_in ? `${onlineCount}/${devices.length}` : null },
+        { id: 'config', label: '账号与配置' },
+        { id: 'downloads', label: '客户端下载', badge: '3 端' },
+        { id: 'deploy', label: 'SSH 部署' },
+        ...(session.is_admin ? [{ id: 'admin', label: '服务端运维' }] : []),
+      ];
+
+      return h(
+        'div',
+        { className: 'rd-shell' },
+        h(
+          'div',
+          { className: 'rd-main' },
+          // Header
+          h(
+            'div',
+            { className: 'rd-topbar' },
+            h(
+              'div',
+              { className: 'rd-title-row' },
+              h('h2', { className: 'rd-title' }, 'wgq-rustdesk 远程工作台'),
+              h('span', { className: 'rd-badge rd-badge-info' }, 'Linux / Windows 通用'),
+              h('span', { className: 'rd-badge rd-badge-ok' }, '与 DSH 生命周期解耦'),
+            ),
+            h(
+              'div',
+              { className: 'rd-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rd-btn rd-btn-xs',
+                  disabled: busy || loading,
+                  onClick: refreshAll,
+                },
+                loading ? '刷新中...' : '刷新状态',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rd-btn rd-btn-xs rd-btn-primary',
+                  disabled: busy || !runtime.installed,
+                  onClick: () => runRuntimeAction('open-gui'),
+                },
+                '打开桌面端',
+              ),
+            ),
+          ),
+
+          // 4-Card Operational Overview Hero Strip
+          h(
+            'div',
+            { className: 'rd-hero-grid' },
+            h(
+              'div',
+              { className: 'rd-hero-card' },
+              h(
+                'div',
+                { className: 'rd-hero-top' },
+                h('span', { className: 'rd-hero-label' }, '本机设备 ID'),
+                session.device_id
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-xs',
+                        onClick: () => copyText(session.device_id, '设备 ID'),
+                      },
+                      '复制',
+                    )
+                  : null,
+              ),
+              h('div', { className: 'rd-hero-val rd-mono' }, formatId(session.device_id)),
+              h('div', { className: 'rd-hero-sub' }, `${runtime.platform || '-'} / ${runtime.arch || '-'}`),
+            ),
+            h(
+              'div',
+              { className: 'rd-hero-card' },
+              h(
+                'div',
+                { className: 'rd-hero-top' },
+                h('span', { className: 'rd-hero-label' }, '后台服务与托盘'),
+                h('span', {
+                  className: `rd-dot ${runtime.serviceRunning ? 'rd-dot-ok rd-dot-pulse' : 'rd-dot-warn'}`,
+                }),
+              ),
+              h(
+                'div',
+                { className: 'rd-hero-val' },
+                runtime.serviceRunning
+                  ? (runtime.trayRunning ? '服务 + 托盘运行中' : '服务运行中')
+                  : (runtime.installed ? '后台服务未启动' : '未安装客户端'),
+              ),
+              h('div', { className: 'rd-hero-sub' }, 'DSH 退出不影响后台服务与托盘'),
+            ),
+            h(
+              'div',
+              { className: 'rd-hero-card' },
+              h(
+                'div',
+                { className: 'rd-hero-top' },
+                h('span', { className: 'rd-hero-label' }, '当前账号'),
+                session.logged_in
+                  ? h(
+                      'span',
+                      { className: `rd-badge ${session.is_admin ? 'rd-badge-warn' : 'rd-badge-info'}` },
+                      session.is_admin ? '管理员' : '普通用户',
+                    )
+                  : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录'),
+              ),
+              h('div', { className: 'rd-hero-val' }, session.logged_in ? session.username : '未登录'),
+              h('div', { className: 'rd-hero-sub rd-mono' }, session.server || '请在「账号与配置」登录'),
+            ),
+            h(
+              'div',
+              { className: 'rd-hero-card' },
+              h(
+                'div',
+                { className: 'rd-hero-top' },
+                h('span', { className: 'rd-hero-label' }, '绕过 TUN / P2P'),
+                h('span', {
+                  className: `rd-dot ${clientOptions['enable-bypass-tun'] ? 'rd-dot-ok' : 'rd-dot-subtle'}`,
+                }),
+              ),
+              h(
+                'div',
+                { className: 'rd-hero-val' },
+                clientOptions['enable-bypass-tun'] ? '已开启绕过 TUN' : '未开启绕过 TUN',
+              ),
+              h(
+                'div',
+                { className: 'rd-hero-sub' },
+                `UDP:${clientOptions['enable-udp-punch'] ? '开' : '关'} · IPv6:${clientOptions['enable-ipv6-punch'] ? '开' : '关'} · WebRTC:${clientOptions['enable-webrtc'] ? '开' : '关'}`,
+              ),
+            ),
+          ),
+
+          // Notice banner
+          notice
+            ? h(
+                'div',
+                {
+                  className: `rd-alert ${notice.type === 'err' ? 'rd-alert-err' : notice.type === 'warn' ? 'rd-alert-warn' : 'rd-alert-ok'} rd-between`,
+                },
+                h('span', null, notice.text),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rd-btn rd-btn-xs',
+                    onClick: () => setNotice(null),
+                  },
+                  '关闭',
+                ),
+              )
+            : null,
+
+          // Segmented Pill Navigation
+          h(
+            'div',
+            { className: 'rd-topbar' },
+            h(
+              'div',
+              { className: 'rd-seg-tabs' },
+              tabs.map((t) =>
+                h(
+                  'button',
+                  {
+                    key: t.id,
+                    type: 'button',
+                    className: `rd-seg-tab${tab === t.id ? ' rd-seg-tab-active' : ''}`,
+                    onClick: () => setTab(t.id),
+                  },
+                  t.label,
+                  t.badge ? h('span', { className: 'rd-pill' }, t.badge) : null,
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'rd-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rd-btn rd-btn-xs',
+                  disabled: busy || !runtime.installed,
+                  onClick: () => runRuntimeAction('start-tray'),
+                },
+                runtime.trayRunning ? '托盘运行中' : '拉起独立托盘',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rd-btn rd-btn-xs',
+                  disabled: busy || !runtime.installed,
+                  onClick: () => runRuntimeAction(runtime.serviceRunning ? 'restart-service' : 'start-service'),
+                },
+                runtime.serviceRunning ? '重启后台服务' : '启动后台服务',
+              ),
+            ),
+          ),
+
+          // TAB 1: DEVICES
+          tab === 'devices'
+            ? h(
+                'div',
+                { className: 'rd-stack' },
+                !runtime.installed
+                  ? h(
+                      'div',
+                      { className: 'rd-alert rd-alert-warn rd-between' },
+                      h('span', null, '本机未检测到 RustDesk 客户端，请先前往「客户端下载」安装 Linux 或 Windows 客户端。'),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'rd-btn rd-btn-xs rd-btn-primary',
+                          onClick: () => setTab('downloads'),
+                        },
+                        '去下载客户端',
+                      ),
+                    )
+                  : null,
+                !session.logged_in
+                  ? h(
+                      'div',
+                      { className: 'rd-card rd-between' },
+                      h(
+                        'div',
+                        null,
+                        h('h3', { className: 'rd-card-title' }, '尚未登录同账号远程桌面'),
+                        h('p', { className: 'rd-sub' }, '登录后自动同步同账号在线设备，全程零服务端 Key 暴露。'),
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'rd-btn rd-btn-primary',
+                          onClick: () => setTab('config'),
+                        },
+                        '前往登录与配置',
+                      ),
+                    )
+                  : h(
+                      'div',
+                      { className: 'rd-card rd-stack' },
+                      h(
+                        'div',
+                        { className: 'rd-between' },
+                        h(
+                          'div',
+                          { className: 'rd-row' },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: `rd-filter-pill${filter === 'all' ? ' rd-filter-pill-active' : ''}`,
+                              onClick: () => setFilter('all'),
+                            },
+                            `全部 (${devices.length})`,
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: `rd-filter-pill${filter === 'online' ? ' rd-filter-pill-active' : ''}`,
+                              onClick: () => setFilter('online'),
+                            },
+                            `在线 (${onlineCount})`,
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: `rd-filter-pill${filter === 'offline' ? ' rd-filter-pill-active' : ''}`,
+                              onClick: () => setFilter('offline'),
+                            },
+                            `离线 (${devices.length - onlineCount})`,
+                          ),
+                        ),
+                        h('input', {
+                          className: 'rd-input',
+                          style: { maxWidth: 240 },
+                          placeholder: '搜索主机名 / 设备 ID / IP',
+                          value: search,
+                          onChange: (e) => setSearch(e.target.value),
+                        }),
+                      ),
+                      filteredDevices.length === 0
+                        ? h('div', { className: 'rd-muted', style: { padding: '20px 0', textAlign: 'center' } }, '当前筛选条件下暂无设备')
+                        : filteredDevices.map((d) => {
+                            const isSelf = String(d.device_id) === String(session.device_id);
+                            return h(
+                              'div',
+                              { key: d.device_id, className: 'rd-device-row' },
+                              h(
+                                'div',
+                                { className: 'rd-device-info' },
+                                h(
+                                  'div',
+                                  { className: 'rd-row' },
+                                  h('span', {
+                                    className: `rd-dot ${d.online ? 'rd-dot-ok rd-dot-pulse' : 'rd-dot-subtle'}`,
+                                  }),
+                                  h('span', { className: 'rd-device-name' }, d.hostname || d.device_id),
+                                  isSelf ? h('span', { className: 'rd-badge rd-badge-info' }, '本机') : null,
+                                  d.online
+                                    ? h('span', { className: 'rd-badge rd-badge-ok' }, '在线')
+                                    : h('span', { className: 'rd-badge rd-badge-subtle' }, '离线'),
+                                ),
+                                h(
+                                  'div',
+                                  { className: 'rd-device-meta' },
+                                  `ID ${formatId(d.device_id)} · ${d.os || '-'} · ${cleanIp(d.last_ip) || '-'}`,
+                                ),
+                              ),
+                              h(
+                                'div',
+                                { className: 'rd-actions' },
+                                !isSelf
+                                  ? [
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'desk',
+                                          type: 'button',
+                                          className: 'rd-btn rd-btn-xs rd-btn-primary',
+                                          disabled: busy,
+                                          onClick: () => handleConnect(d.device_id, 'desktop'),
+                                        },
+                                        '连接桌面',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'file',
+                                          type: 'button',
+                                          className: 'rd-btn rd-btn-xs',
+                                          disabled: busy,
+                                          onClick: () => handleConnect(d.device_id, 'file'),
+                                        },
+                                        '文件',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'term',
+                                          type: 'button',
+                                          className: 'rd-btn rd-btn-xs',
+                                          disabled: busy,
+                                          onClick: () => handleConnect(d.device_id, 'terminal'),
+                                        },
+                                        '终端',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          key: 'exec',
+                                          type: 'button',
+                                          className: 'rd-btn rd-btn-xs',
+                                          disabled: busy,
+                                          onClick: () => {
+                                            setExecModal(d);
+                                            setExecOutput('');
+                                          },
+                                        },
+                                        '远程命令',
+                                      ),
+                                    ]
+                                  : null,
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'rd-btn rd-btn-xs rd-btn-danger',
+                                    disabled: busy,
+                                    onClick: () => handleUnbind(d.device_id),
+                                  },
+                                  '解绑',
+                                ),
+                              ),
+                            );
+                          }),
+                    ),
+              )
+            : null,
+
+          // TAB 2: ACCOUNT & CLIENT CONFIG
+          tab === 'config'
+            ? h(
+                'div',
+                { className: 'rd-grid-2' },
+                // Account login / session card
+                h(
+                  'div',
+                  { className: 'rd-card rd-stack' },
+                  h(
+                    'div',
+                    { className: 'rd-card-head' },
+                    h(
+                      'div',
+                      null,
+                      h('h3', { className: 'rd-card-title' }, '账号会话（零 Key 托管）'),
+                      h('p', { className: 'rd-sub' }, '所有客户端登录、配置入口统一收口于 DSH Web'),
+                    ),
+                    session.logged_in
+                      ? h('span', { className: 'rd-badge rd-badge-ok' }, '已登录')
+                      : h('span', { className: 'rd-badge rd-badge-subtle' }, '未登录'),
+                  ),
+                  h(
+                    'form',
+                    { className: 'rd-stack', onSubmit: handleLogin },
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '服务端地址（IP 或域名，默认 21114）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: loginServer,
+                        onChange: (e) => setLoginServer(e.target.value),
+                        placeholder: 'http://192.168.1.10:21114',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '用户名'),
+                      h('input', {
+                        className: 'rd-input',
+                        value: loginUser,
+                        onChange: (e) => setLoginUser(e.target.value),
+                        placeholder: '输入账号名',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '密码（仅通过 stdin 安全传递）'),
+                      h('input', {
+                        type: 'password',
+                        className: 'rd-input',
+                        value: loginPass,
+                        onChange: (e) => setLoginPass(e.target.value),
+                        placeholder: '输入账号密码',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-actions' },
+                      h(
+                        'button',
+                        { type: 'submit', className: 'rd-btn rd-btn-primary', disabled: busy },
+                        session.logged_in ? '切换 / 重新登录' : '登录并同步设备',
+                      ),
+                      session.logged_in
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rd-btn rd-btn-danger',
+                              disabled: busy,
+                              onClick: handleLogout,
+                            },
+                            '退出登录',
+                          )
+                        : null,
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-subcard' },
+                    h('div', { style: { fontWeight: 600, fontSize: 12.5, marginBottom: 6 } }, '后台服务与托盘独立运行控制'),
+                    h(SwitchRow, {
+                      label: '独立系统托盘开机自启',
+                      desc: '写入 OS 原生自启项（Linux autostart / Windows Startup），DSH 不启动也能常驻托盘',
+                      checked: runtime.autostartTray,
+                      disabled: busy || !runtime.installed,
+                      onToggle: (val) => runRuntimeAction('set-autostart', { enabled: val }),
+                    }),
+                    h(
+                      'div',
+                      { className: 'rd-field', style: { marginTop: 10 } },
+                      h('label', { className: 'rd-label' }, '自定义客户端可执行文件路径（可选，留空自动探测）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: binaryPath,
+                        onChange: (e) => setBinaryPath(e.target.value),
+                        placeholder: runtime.binaryPath || '/usr/bin/rustdesk 或 C:\\Program Files\\RustDesk\\rustdesk.exe',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-actions', style: { marginTop: 10 } },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'rd-btn rd-btn-xs rd-btn-primary',
+                          disabled: busy,
+                          onClick: savePluginSettings,
+                        },
+                        '保存路径设置',
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Client network / P2P / bypass-TUN options card
+                h(
+                  'div',
+                  { className: 'rd-card rd-stack' },
+                  h(
+                    'div',
+                    { className: 'rd-card-head' },
+                    h(
+                      'div',
+                      null,
+                      h('h3', { className: 'rd-card-title' }, '客户端网络、P2P 与绕过 TUN 配置'),
+                      h('p', { className: 'rd-sub rd-mono' }, overview?.clientConfigDir || 'RustDesk_local.toml'),
+                    ),
+                    h('span', { className: 'rd-badge rd-badge-purple' }, '双端同步'),
+                  ),
+                  h(
+                    'div',
+                    null,
+                    h(SwitchRow, {
+                      label: '绕过虚拟网卡 / TUN 代理',
+                      desc: '直连与打洞流量绑定物理网卡，避免代理/VPN 劫持导致打洞失败',
+                      checked: clientOptions['enable-bypass-tun'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-bypass-tun', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用 UDP (KCP) 打洞',
+                      desc: '跨公网优先 UDP 穿透直连，延迟最低',
+                      checked: clientOptions['enable-udp-punch'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-udp-punch', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用 TCP 打洞',
+                      desc: 'UDP 受限网络下回退 TCP 穿透',
+                      checked: clientOptions['enable-tcp-punch'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-tcp-punch', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用 IPv6 直连打洞',
+                      desc: '双端具备公网 IPv6 时直接点对点穿透',
+                      checked: clientOptions['enable-ipv6-punch'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-ipv6-punch', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用 WebRTC P2P (ICE)',
+                      desc: '复杂对称 NAT 环境下通过 ICE 候选对协商直连',
+                      checked: clientOptions['enable-webrtc'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-webrtc', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用局域网内网直连发现',
+                      desc: '同局域网设备自动识别并直连，不经公网中继',
+                      checked: clientOptions['enable-lan-discovery'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-lan-discovery', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '允许 WebSocket 备用通道',
+                      desc: '企业防火墙封锁常规端口时通过 WS 端口中继',
+                      checked: clientOptions['allow-websocket'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('allow-websocket', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '启用硬件编解码 (HWCodec)',
+                      desc: '降低远控画面 CPU 占用',
+                      checked: clientOptions['enable-hwcodec'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('enable-hwcodec', v),
+                    }),
+                    h(SwitchRow, {
+                      label: '禁用 UDP',
+                      desc: '仅在网络严格限制 UDP 时开启',
+                      checked: clientOptions['disable-udp'],
+                      disabled: busy,
+                      onToggle: (v) => toggleClientOption('disable-udp', v),
+                    }),
+                  ),
+                ),
+              )
+            : null,
+
+          // TAB 3: DOWNLOADS (Android, Linux, Windows)
+          tab === 'downloads'
+            ? h(
+                'div',
+                { className: 'rd-stack' },
+                h(
+                  'div',
+                  { className: 'rd-grid-3' },
+                  (downloads.items || []).map((item) =>
+                    h(
+                      'div',
+                      { key: item.id, className: 'rd-dl-card' },
+                      h(
+                        'div',
+                        { className: 'rd-between' },
+                        h('h3', { className: 'rd-card-title' }, item.name),
+                        h('span', { className: 'rd-badge rd-badge-info' }, `v${item.version}`),
+                      ),
+                      h(
+                        'div',
+                        { className: 'rd-row' },
+                        h('span', { className: 'rd-badge rd-badge-subtle rd-mono' }, item.arch),
+                        item.localAvailable
+                          ? h('span', { className: 'rd-badge rd-badge-ok' }, `本机已有包 ${formatSize(item.localSize)}`)
+                          : h('span', { className: 'rd-badge rd-badge-warn' }, '云端 Release'),
+                      ),
+                      h('p', { className: 'rd-sub' }, item.installHint),
+                      h('div', { className: 'rd-dl-url' }, item.downloadUrl),
+                      h(
+                        'div',
+                        { className: 'rd-actions' },
+                        h(
+                          'a',
+                          {
+                            href: item.downloadUrl,
+                            target: '_blank',
+                            rel: 'noreferrer',
+                            className: 'rd-btn rd-btn-primary rd-btn-xs',
+                          },
+                          '下载安装包',
+                        ),
+                        item.localAvailable
+                          ? h(
+                              'a',
+                              {
+                                href: item.localUrl,
+                                download: item.filename,
+                                className: 'rd-btn rd-btn-xs',
+                              },
+                              '本机直下',
+                            )
+                          : null,
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'rd-btn rd-btn-xs',
+                            onClick: () => copyText(item.downloadUrl, `${item.name} 下载链接`),
+                          },
+                          '复制链接',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Custom release repo / mirror override
+                h(
+                  'div',
+                  { className: 'rd-card rd-stack' },
+                  h(
+                    'div',
+                    { className: 'rd-between' },
+                    h(
+                      'div',
+                      null,
+                      h('h3', { className: 'rd-card-title' }, '下载源与镜像地址配置'),
+                      h('p', { className: 'rd-sub' }, '默认指向 GitHub Releases 公开直链；也可单独覆写任意一端的内网/CDN 下载地址。'),
+                    ),
+                    downloads.releasesPage
+                      ? h(
+                          'a',
+                          {
+                            href: downloads.releasesPage,
+                            target: '_blank',
+                            rel: 'noreferrer',
+                            className: 'rd-btn rd-btn-xs',
+                          },
+                          '查看 GitHub Releases',
+                        )
+                      : null,
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-grid-2' },
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'GitHub 仓库 (owner/repo)'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: releaseRepo,
+                        onChange: (e) => setReleaseRepo(e.target.value),
+                        placeholder: 'wug7077-boop/wgq-rustdesk',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'Android APK 自定义直链（留空走 Release）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: dlAndroid,
+                        onChange: (e) => setDlAndroid(e.target.value),
+                        placeholder: 'https://.../remoteops-1.5.5-android-arm64.apk',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'Linux .deb 自定义直链（留空走 Release）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: dlLinux,
+                        onChange: (e) => setDlLinux(e.target.value),
+                        placeholder: 'https://.../rustdesk-1.5.5-linux-amd64.deb',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'Windows x64 自定义直链（留空走 Release）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: dlWindows,
+                        onChange: (e) => setDlWindows(e.target.value),
+                        placeholder: 'https://.../rustdesk-1.5.5-windows-x64.zip',
+                      }),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-primary',
+                        disabled: busy,
+                        onClick: savePluginSettings,
+                      },
+                      '保存下载源配置',
+                    ),
+                  ),
+                ),
+              )
+            : null,
+
+          // TAB 4: SSH REMOTE DEPLOY
+          tab === 'deploy'
+            ? h(
+                'div',
+                { className: 'rd-stack' },
+                h(
+                  'div',
+                  { className: 'rd-card rd-stack' },
+                  h('h3', { className: 'rd-card-title' }, '通过 SSH 远程检测 / 部署服务端 / 注册账号'),
+                  h('p', { className: 'rd-sub' }, '已通过客户端部署过的服务端不会重复部署，且永不返回任何 Key。'),
+                  h(
+                    'div',
+                    { className: 'rd-grid-3' },
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '目标主机 IP / 域名'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: sshHost,
+                        onChange: (e) => setSshHost(e.target.value),
+                        placeholder: '192.168.1.10',
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'SSH 端口'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: sshPort,
+                        onChange: (e) => setSshPort(e.target.value),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'SSH 用户名'),
+                      h('input', {
+                        className: 'rd-input',
+                        value: sshUser,
+                        onChange: (e) => setSshUser(e.target.value),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, 'SSH 密码（可选）'),
+                      h('input', {
+                        type: 'password',
+                        className: 'rd-input',
+                        value: sshPass,
+                        onChange: (e) => setSshPass(e.target.value),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '私钥路径（可选）'),
+                      h('input', {
+                        className: 'rd-input rd-mono',
+                        value: sshKey,
+                        onChange: (e) => setSshKey(e.target.value),
+                        placeholder: '~/.ssh/id_ed25519',
+                      }),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn',
+                        disabled: busy || !sshHost,
+                        onClick: () => handleSshAction('inspect'),
+                      },
+                      '检测服务端状态',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-primary',
+                        disabled: busy || !sshHost,
+                        onClick: () => handleSshAction('deploy'),
+                      },
+                      '远程部署服务端',
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-subcard rd-grid-3' },
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '注册账号名'),
+                      h('input', {
+                        className: 'rd-input',
+                        value: sshRegAccount,
+                        onChange: (e) => setSshRegAccount(e.target.value),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '初始密码'),
+                      h('input', {
+                        type: 'password',
+                        className: 'rd-input',
+                        value: sshRegPass,
+                        onChange: (e) => setSshRegPass(e.target.value),
+                      }),
+                    ),
+                    h(
+                      'div',
+                      { className: 'rd-field' },
+                      h('label', { className: 'rd-label' }, '角色'),
+                      h(
+                        'select',
+                        {
+                          className: 'rd-select',
+                          value: sshRegRole,
+                          onChange: (e) => setSshRegRole(e.target.value),
+                        },
+                        h('option', { value: 'admin' }, '管理员 (admin)'),
+                        h('option', { value: 'user' }, '普通用户 (user)'),
+                      ),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn',
+                        disabled: busy || !sshHost || !sshRegAccount || !sshRegPass,
+                        onClick: () => handleSshAction('register'),
+                      },
+                      '通过 SSH 注册账号',
+                    ),
+                  ),
+                ),
+                h(TerminalBox, {
+                  title: 'ssh-deploy output (zero-key)',
+                  text: sshOutput,
+                  emptyText: '执行检测、部署或注册后，结果 JSON 将显示在这里',
+                }),
+              )
+            : null,
+
+          // TAB 5: ADMIN OPS
+          tab === 'admin' && session.is_admin
+            ? h(
+                'div',
+                { className: 'rd-stack' },
+                h(
+                  'div',
+                  { className: 'rd-card rd-between' },
+                  h(
+                    'div',
+                    null,
+                    h('h3', { className: 'rd-card-title' }, '服务端运维控制'),
+                    h(
+                      'p',
+                      { className: 'rd-sub rd-mono' },
+                      `版本 ${adminData?.overview?.version || '-'} · 用户 ${adminData?.users?.length ?? '-'} · 全服设备 ${adminData?.devices?.length ?? '-'}`,
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'rd-actions' },
+                    h(
+                      'select',
+                      {
+                        className: 'rd-select',
+                        style: { width: 110 },
+                        value: logService,
+                        onChange: (e) => setLogService(e.target.value),
+                      },
+                      h('option', { value: 'hbbs' }, 'hbbs'),
+                      h('option', { value: 'hbbr' }, 'hbbr'),
+                    ),
+                    h(
+                      'button',
+                      { type: 'button', className: 'rd-btn rd-btn-xs', disabled: busy, onClick: loadAdmin },
+                      '刷新运维',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-xs rd-btn-danger',
+                        disabled: busy,
+                        onClick: async () => {
+                          if (!window.confirm('确定重启远程服务端 hbbs + hbbr 吗？')) return;
+                          setBusy(true);
+                          try {
+                            await apiFetch('/admin/restart', {
+                              method: 'POST',
+                              body: JSON.stringify({ target: 'all' }),
+                            });
+                            showNotice('ok', '重启指令已下发');
+                          } catch (err) {
+                            showNotice('err', err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        },
+                      },
+                      '重启服务端',
+                    ),
+                  ),
+                ),
+                adminData?.devices?.length
+                  ? h(
+                      'div',
+                      { className: 'rd-table-wrap' },
+                      h(
+                        'table',
+                        { className: 'rd-table' },
+                        h(
+                          'thead',
+                          null,
+                          h(
+                            'tr',
+                            null,
+                            h('th', null, '设备 ID'),
+                            h('th', null, '主机名'),
+                            h('th', null, '归属账号'),
+                            h('th', null, '系统 / IP'),
+                            h('th', null, '状态'),
+                            h('th', null, '操作'),
+                          ),
+                        ),
+                        h(
+                          'tbody',
+                          null,
+                          adminData.devices.map((d) =>
+                            h(
+                              'tr',
+                              { key: d.device_id },
+                              h('td', { className: 'rd-mono' }, formatId(d.device_id)),
+                              h('td', null, d.hostname || '-'),
+                              h('td', null, d.username || '-'),
+                              h('td', { className: 'rd-mono' }, `${d.os || '-'} · ${cleanIp(d.last_ip)}`),
+                              h(
+                                'td',
+                                null,
+                                h(
+                                  'span',
+                                  { className: `rd-badge ${d.online ? 'rd-badge-ok' : 'rd-badge-subtle'}` },
+                                  d.online ? '在线' : '离线',
+                                ),
+                              ),
+                              h(
+                                'td',
+                                null,
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'rd-btn rd-btn-xs rd-btn-danger',
+                                    disabled: busy,
+                                    onClick: async () => {
+                                      if (!window.confirm(`确定踢下线设备 ${d.device_id} 吗？`)) return;
+                                      setBusy(true);
+                                      try {
+                                        await apiFetch('/admin/kick', {
+                                          method: 'POST',
+                                          body: JSON.stringify({ deviceId: d.device_id }),
+                                        });
+                                        showNotice('ok', `已踢下线 ${d.device_id}`);
+                                        await loadAdmin();
+                                      } catch (err) {
+                                        showNotice('err', err.message);
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    },
+                                  },
+                                  '踢下线',
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
+                h(TerminalBox, {
+                  title: `${logService}.log · ${adminLogs.length} lines (redacted)`,
+                  text: adminLogs.join('\n'),
+                  emptyText: '暂无服务端日志输出',
+                }),
+              )
+            : null,
+        ),
+
+        // Headless Exec Modal (Desktop Dialog -> Mobile Bottom Sheet)
+        execModal
+          ? h(
+              'div',
+              { className: 'rd-modal-mask', onClick: () => setExecModal(null) },
+              h(
+                'div',
+                { className: 'rd-modal', onClick: (e) => e.stopPropagation() },
+                h(
+                  'div',
+                  { className: 'rd-modal-head' },
+                  h(
+                    'div',
+                    null,
+                    h('h3', { className: 'rd-card-title' }, `远程命令 · ${execModal.hostname || execModal.device_id}`),
+                    h('p', { className: 'rd-sub rd-mono' }, `ID ${formatId(execModal.device_id)}`),
+                  ),
+                  h(
+                    'button',
+                    { type: 'button', className: 'rd-btn rd-btn-xs', onClick: () => setExecModal(null) },
+                    '关闭',
+                  ),
+                ),
+                h(
+                  'div',
+                  { className: 'rd-modal-body' },
+                  h(
+                    'div',
+                    { className: 'rd-field' },
+                    h('label', { className: 'rd-label' }, 'Shell 命令'),
+                    h('input', {
+                      className: 'rd-input rd-mono',
+                      value: execCmd,
+                      onChange: (e) => setExecCmd(e.target.value),
+                      placeholder: 'uname -a && uptime',
+                    }),
+                  ),
+                  h(TerminalBox, {
+                    title: 'remote exec',
+                    text: execOutput,
+                    emptyText: '点击下方执行按钮运行无头远程命令',
+                  }),
+                  h(
+                    'div',
+                    { className: 'rd-modal-foot' },
+                    h(
+                      'button',
+                      { type: 'button', className: 'rd-btn', onClick: () => setExecModal(null) },
+                      '取消',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-primary',
+                        disabled: busy || !execCmd.trim(),
+                        onClick: handleExec,
+                      },
+                      busy ? '执行中...' : '执行命令',
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    function apply(ctx) {
+      try {
+        ctx.slots.inject('main', () =>
+          ctx.slots.register({ name: 'main', key: PANEL_KEY }, RustDeskWorkbenchPanel),
+        );
+      } catch (err) {
+        console.warn('[wgq-rustdesk] main panel not registered:', err);
+      }
+      try {
+        ctx.slots.inject('sidebar.panellist', () =>
+          ctx.slots.register(
+            { name: 'sidebar.panellist', id: PANEL_KEY, order: 22, label: () => PANEL_LABEL },
+            RustDeskIcon,
+          ),
+        );
+      } catch (err) {
+        console.warn('[wgq-rustdesk] sidebar entry not registered:', err);
+      }
+    }
+
+    return { inject: ['slots'], apply, RustDeskWorkbenchPanel };
+  },
+});

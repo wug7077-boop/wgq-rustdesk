@@ -1,0 +1,108 @@
+name: Build Windows x64 Client & Attach to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to attach Windows artifact to (optional, e.g. v1.5.5)'
+        required: false
+        default: 'v1.5.5'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      RUSTUP_TOOLCHAIN: 1.75.0
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.75.0
+        uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Cache vcpkg packages
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed\x64-windows-static
+          key: vcpkg-win-x64-v1-libvpx-libyuv-opus-aom
+
+      - name: Install vcpkg dependencies
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (!(Test-Path C:\vcpkg)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git C:\vcpkg
+            & C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          }
+          & C:\vcpkg\vcpkg.exe install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
+
+      - name: Download Sciter / Windows runtime DLLs & build Rust + Flutter
+        shell: pwsh
+        working-directory: rustdesk
+        run: |
+          $env:VCPKG_ROOT = "C:\vcpkg"
+          Push-Location libs/virtual_display/dylib
+          cargo build --locked --release
+          Pop-Location
+          cargo build --locked --release --lib --features flutter
+          if (!(Test-Path "target/release/librustdesk.dll")) {
+            throw "librustdesk.dll not produced"
+          }
+          Push-Location flutter
+          flutter pub get
+          flutter build windows --release
+          Pop-Location
+          Copy-Item "target/release/deps/dylib_virtual_display.dll" "flutter/build/windows/x64/runner/Release/" -Force
+          Copy-Item "target/release/librustdesk.dll" "flutter/build/windows/x64/runner/Release/" -Force
+
+      - name: Package rustdesk-windows-x64.zip
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path "rustdesk/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $outZip = "rustdesk-$ver-windows-x64.zip"
+          Compress-Archive -Path "rustdesk/flutter/build/windows/x64/runner/Release/*" -DestinationPath $outZip -Force
+          $hash = (Get-FileHash $outZip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $outZip" | Out-File -Encoding ascii "$outZip.sha256"
+          echo "ASSET_NAME=$outZip" >> $env:GITHUB_ENV
+          echo "ASSET_SHA=$outZip.sha256" >> $env:GITHUB_ENV
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: |
+            ${{ env.ASSET_NAME }}
+            ${{ env.ASSET_SHA }}
+
+      - name: Attach Windows zip to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.release_tag }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { exit 0 }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "$tag" --notes "Automated release assets for wgq-rustdesk $tag"
+          }
+          gh release upload $tag "${{ env.ASSET_NAME }}" "${{ env.ASSET_SHA }}" --clobber

@@ -1,0 +1,6 @@
+{
+  "inlineJs": ["client.js"],
+  "prefix": "rd-",
+  "ignoreClasses": [],
+  "strictColors": false
+}

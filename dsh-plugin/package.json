@@ -1,0 +1,42 @@
+{
+  "name": "@wgq/dsh-rustdesk",
+  "version": "1.5.5",
+  "private": false,
+  "type": "module",
+  "description": "Zero-boot-cost DeepSeek Harness (DSH) Web plugin for wgq-rustdesk (Linux & Windows). Fully decoupled background service & tray, zero-key account configuration, and Android/Linux/Windows client downloads.",
+  "license": "AGPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wug7077-boop/wgq-rustdesk.git",
+    "directory": "dsh-plugin"
+  },
+  "homepage": "https://github.com/wug7077-boop/wgq-rustdesk#readme",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

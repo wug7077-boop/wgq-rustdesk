@@ -1,0 +1,5 @@
+# Bundle patch: insert the Host row so the Web Client panel & sidebar entry load lazily.
+- insert:
+    - id: wgq-rustdesk
+      name: '@wgq/dsh-rustdesk'
+      config: {}
