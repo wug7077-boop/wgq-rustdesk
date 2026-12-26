@@ -93,6 +93,7 @@ test('host apply() is strictly zero-boot-cost (< 10ms) and disposes cleanly with
   assert.ok(elapsedMs < 10, `apply() should be < 10ms, got ${elapsedMs.toFixed(2)}ms`);
   assert.equal(registeredRoute?.kind, 'prefix');
   assert.equal(registeredRoute?.path, '/rustdesk/api');
+  assert.equal(registeredRoute?.auth, 'required');
   assert.equal(typeof registeredRoute?.handler, 'function');
 
   // Dispose only unregisters route
@@ -119,7 +120,7 @@ test('API router enforces fail-closed DSH admission (503 / 401 / 403 / 200)', as
     assert.equal(res.status, 401);
   }
 
-  // 3. Admitted operator -> 200 health + downloads
+  // 3. Admitted operator (DSH 0.2.x ctx.connection.admit) -> 200 health + downloads
   {
     const ctx = { get: (k) => (k === 'connection' ? { admit: () => ({ peer: { id: 'owner' } }) } : undefined) };
     const handler = createRustDeskApiHandler(ctx);
@@ -134,6 +135,15 @@ test('API router enforces fail-closed DSH admission (503 / 401 / 403 / 200)', as
     assert.equal(resDl.status, 200);
     const ids = resDl.json().items.map((x) => x.id);
     assert.deepEqual(ids, ['android', 'linux', 'windows']);
+  }
+
+  // 4. Admitted operator (DSH 0.3.x webServer auth:'required' passes PeerScope as 3rd arg) -> 200
+  {
+    const handler = createRustDeskApiHandler({});
+    const resHealth = makeMockRes();
+    await handler(makeMockReq('GET', '/rustdesk/api/health'), resHealth, { id: 'peer-03' });
+    assert.equal(resHealth.status, 200);
+    assert.equal(resHealth.json().decoupled, true);
   }
 
   assert.equal(admitRequest(null, {}).unavailable, true);

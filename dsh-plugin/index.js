@@ -27,6 +27,7 @@ export function apply(ctx) {
         dispose = webServer.register({
           kind: 'prefix',
           path: API_PREFIX,
+          auth: 'required',
           handler,
         });
       } catch (err) {

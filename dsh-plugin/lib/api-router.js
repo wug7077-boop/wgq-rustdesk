@@ -57,16 +57,21 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
   const admitFn = deps.admitRequest || admitRequest;
   const resolveHandleFn = deps.resolveConnectionHandle || resolveConnectionHandle;
 
-  return async function handleRustDeskApi(req, res) {
-    // 1. Official DSH admission gate (fail-closed)
-    const admission = admitFn(resolveHandleFn(ctx), req.headers);
-    if (!admission.ok) {
-      const status = 'rejected' in admission ? admission.rejected : 503;
-      const msg = 'rejected' in admission
-        ? (status === 401 ? 'unauthorized' : 'forbidden')
-        : 'admission-unavailable';
-      sendJson(res, status, { ok: false, code: status, error: msg });
-      return;
+  return async function handleRustDeskApi(req, res, peer) {
+    // 1. Official DSH admission gate (fail-closed):
+    // - DSH 0.3.x `webServer.register({ auth: 'required' })` enforces `'webserver/authorize'`
+    //   before calling `handler(req, res, peer)` and supplies a live `PeerScope` object.
+    // - DSH 0.2.x invokes `handler(req, res)` without `peer`; fall back to `ctx.connection.admit()`.
+    if (!peer || typeof peer !== 'object') {
+      const admission = admitFn(resolveHandleFn(ctx), req.headers);
+      if (!admission.ok) {
+        const status = 'rejected' in admission ? admission.rejected : 503;
+        const msg = 'rejected' in admission
+          ? (status === 401 ? 'unauthorized' : 'forbidden')
+          : 'admission-unavailable';
+        sendJson(res, status, { ok: false, code: status, error: msg });
+        return;
+      }
     }
 
     const method = String(req.method || 'GET').toUpperCase();
