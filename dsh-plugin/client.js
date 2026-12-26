@@ -614,6 +614,7 @@ window.__ModuleLoader__.load({
       const [loginServer, setLoginServer] = useState('');
       const [loginUser, setLoginUser] = useState('');
       const [loginPass, setLoginPass] = useState('');
+      const [loginAccountId, setLoginAccountId] = useState('');
       const [showSwitchLogin, setShowSwitchLogin] = useState(false);
 
       // In-plugin client install / reinstall / uninstall modal
@@ -637,6 +638,7 @@ window.__ModuleLoader__.load({
       const [execOutput, setExecOutput] = useState('');
 
       // SSH deploy form
+      const [sshProfileId, setSshProfileId] = useState('');
       const [sshHost, setSshHost] = useState('');
       const [sshPort, setSshPort] = useState('22');
       const [sshUser, setSshUser] = useState('root');
@@ -758,6 +760,16 @@ window.__ModuleLoader__.load({
       const session = overview?.session || {};
       const clientOptions = overview?.clientOptions || {};
       const downloads = overview?.downloads || { items: [] };
+      const authHub = overview?.authHub || { available: false, unlocked: false, sshHosts: [], accounts: [] };
+      const selectedAuthAccount = useMemo(
+        () => (authHub.accounts || []).find((a) => a.id === loginAccountId) || null,
+        [authHub.accounts, loginAccountId],
+      );
+      const selectedAuthSsh = useMemo(
+        () => (authHub.sshHosts || []).find((s) => s.id === sshProfileId) || null,
+        [authHub.sshHosts, sshProfileId],
+      );
+      const effectiveSshReady = Boolean(selectedAuthSsh || sshHost);
       const onlineCount = useMemo(() => devices.filter((d) => d.online).length, [devices]);
       const filteredDevices = useMemo(() => {
         const q = search.trim().toLowerCase();
@@ -840,9 +852,12 @@ window.__ModuleLoader__.load({
         e.preventDefault();
         setBusy(true);
         try {
+          const body = selectedAuthAccount
+            ? { accountProfileId: selectedAuthAccount.id }
+            : { server: loginServer, username: loginUser, password: loginPass };
           const res = await apiFetch('/auth/login', {
             method: 'POST',
-            body: JSON.stringify({ server: loginServer, username: loginUser, password: loginPass }),
+            body: JSON.stringify(body),
           });
           setLoginPass('');
           setShowSwitchLogin(false);
@@ -975,13 +990,15 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setSshOutput(`正在执行 SSH ${kind}...`);
         try {
-          const payload = {
-            host: sshHost,
-            port: Number(sshPort) || 22,
-            user: sshUser || 'root',
-            password: sshPass,
-            keyPath: sshKey,
-          };
+          const payload = selectedAuthSsh
+            ? { sshProfileId: selectedAuthSsh.id }
+            : {
+                host: sshHost,
+                port: Number(sshPort) || 22,
+                user: sshUser || 'root',
+                password: sshPass,
+                keyPath: sshKey,
+              };
           if (kind === 'register') {
             payload.account = sshRegAccount;
             payload.accountPassword = sshRegPass;
@@ -1511,47 +1528,93 @@ window.__ModuleLoader__.load({
                       ? h(
                           'form',
                           { className: 'rd-stack', onSubmit: handleLogin },
-                          h(
-                            'div',
-                            { className: 'rd-field' },
-                            h('label', { className: 'rd-label' }, '服务端地址（IP 或域名，默认 21114）'),
-                            h('input', {
-                              className: 'rd-input rd-mono',
-                              value: loginServer,
-                              onChange: (e) => setLoginServer(e.target.value),
-                              placeholder: 'http://192.168.1.10:21114',
-                            }),
-                          ),
-                          h(
-                            'div',
-                            { className: 'rd-field' },
-                            h('label', { className: 'rd-label' }, '用户名'),
-                            h('input', {
-                              className: 'rd-input',
-                              value: loginUser,
-                              onChange: (e) => setLoginUser(e.target.value),
-                              placeholder: '输入账号名',
-                            }),
-                          ),
-                          h(
-                            'div',
-                            { className: 'rd-field' },
-                            h('label', { className: 'rd-label' }, '密码（仅通过 stdin / HTTPS 安全传递，绝不明文落盘）'),
-                            h('input', {
-                              type: 'password',
-                              className: 'rd-input',
-                              value: loginPass,
-                              onChange: (e) => setLoginPass(e.target.value),
-                              placeholder: '输入账号密码',
-                            }),
-                          ),
+                          authHub.available
+                            ? h(
+                                'div',
+                                { className: 'rd-subcard rd-stack' },
+                                h(
+                                  'div',
+                                  { className: 'rd-field' },
+                                  h('label', { className: 'rd-label' }, '凭据中心注入（可选 · 满足地址/账号/密码即可选来登录）'),
+                                  authHub.unlocked
+                                    ? h(
+                                        'select',
+                                        {
+                                          className: 'rd-select',
+                                          value: loginAccountId,
+                                          onChange: (e) => setLoginAccountId(e.target.value),
+                                        },
+                                        h('option', { value: '' }, '手动输入服务端与账号密码'),
+                                        (authHub.accounts || []).map((a) => h(
+                                          'option',
+                                          { key: a.id, value: a.id },
+                                          `${a.matchTier === 'exact-service' ? '[专属] ' : '[通用可用] '}${a.name} (${a.username} @ ${a.endpoint})${a.isDefault ? ' ★默认' : ''}`,
+                                        )),
+                                      )
+                                    : h(
+                                        'p',
+                                        { className: 'rd-sub' },
+                                        '已检测到凭据中心（当前未解锁）：请先在左侧「凭据中心」主密码登录后点刷新，或直接在下方手动填写。',
+                                      ),
+                                ),
+                                selectedAuthAccount
+                                  ? h(
+                                      'p',
+                                      { className: 'rd-sub rd-mono' },
+                                      `将由凭据中心在服务端安全注入：${selectedAuthAccount.username} @ ${selectedAuthAccount.endpoint}（浏览器不接触明文密码）`,
+                                    )
+                                  : null,
+                              )
+                            : null,
+                          !selectedAuthAccount
+                            ? h(
+                                React.Fragment,
+                                null,
+                                h(
+                                  'div',
+                                  { className: 'rd-field' },
+                                  h('label', { className: 'rd-label' }, '服务端地址（IP 或域名，默认 21114）'),
+                                  h('input', {
+                                    className: 'rd-input rd-mono',
+                                    value: loginServer,
+                                    onChange: (e) => setLoginServer(e.target.value),
+                                    placeholder: 'http://192.168.1.10:21114',
+                                  }),
+                                ),
+                                h(
+                                  'div',
+                                  { className: 'rd-field' },
+                                  h('label', { className: 'rd-label' }, '用户名'),
+                                  h('input', {
+                                    className: 'rd-input',
+                                    value: loginUser,
+                                    onChange: (e) => setLoginUser(e.target.value),
+                                    placeholder: '输入账号名',
+                                  }),
+                                ),
+                                h(
+                                  'div',
+                                  { className: 'rd-field' },
+                                  h('label', { className: 'rd-label' }, '密码（仅通过 stdin / HTTPS 安全传递，绝不明文落盘）'),
+                                  h('input', {
+                                    type: 'password',
+                                    className: 'rd-input',
+                                    value: loginPass,
+                                    onChange: (e) => setLoginPass(e.target.value),
+                                    placeholder: '输入账号密码',
+                                  }),
+                                ),
+                              )
+                            : null,
                           h(
                             'div',
                             { className: 'rd-actions' },
                             h(
                               'button',
                               { type: 'submit', className: 'rd-btn rd-btn-primary', disabled: busy },
-                              session.logged_in ? '切换并同步桌面端' : '在 DSH 内登录并同步桌面端',
+                              selectedAuthAccount
+                                ? '使用所选凭据登录并同步桌面端'
+                                : (session.logged_in ? '切换并同步桌面端' : '在 DSH 内登录并同步桌面端'),
                             ),
                             !session.logged_in
                               ? h(
@@ -1925,63 +1988,103 @@ window.__ModuleLoader__.load({
                   { className: 'rd-card rd-stack' },
                   h('h3', { className: 'rd-card-title' }, '通过 SSH 远程检测 / 部署服务端 / 注册账号'),
                   h('p', { className: 'rd-sub' }, '已通过客户端部署过的服务端不会重复部署，且永不返回任何 Key。'),
-                  h(
-                    'div',
-                    { className: 'rd-grid-3' },
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, '目标主机 IP / 域名'),
-                      h('input', {
-                        className: 'rd-input rd-mono',
-                        value: sshHost,
-                        onChange: (e) => setSshHost(e.target.value),
-                        placeholder: '192.168.1.10',
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, 'SSH 端口'),
-                      h('input', {
-                        className: 'rd-input rd-mono',
-                        value: sshPort,
-                        onChange: (e) => setSshPort(e.target.value),
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, 'SSH 用户名'),
-                      h('input', {
-                        className: 'rd-input',
-                        value: sshUser,
-                        onChange: (e) => setSshUser(e.target.value),
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, 'SSH 密码（可选）'),
-                      h('input', {
-                        type: 'password',
-                        className: 'rd-input',
-                        value: sshPass,
-                        onChange: (e) => setSshPass(e.target.value),
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { className: 'rd-field' },
-                      h('label', { className: 'rd-label' }, '私钥路径（可选）'),
-                      h('input', {
-                        className: 'rd-input rd-mono',
-                        value: sshKey,
-                        onChange: (e) => setSshKey(e.target.value),
-                        placeholder: '~/.ssh/id_ed25519',
-                      }),
-                    ),
-                  ),
+                  authHub.available
+                    ? h(
+                        'div',
+                        { className: 'rd-subcard rd-stack' },
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, '从凭据中心选择 SSH 云服务器（支持多台切换，浏览器零明文）'),
+                          authHub.unlocked
+                            ? h(
+                                'select',
+                                {
+                                  className: 'rd-select',
+                                  value: sshProfileId,
+                                  onChange: (e) => setSshProfileId(e.target.value),
+                                },
+                                h('option', { value: '' }, '手动输入 SSH 连接信息'),
+                                (authHub.sshHosts || []).map((item) => h(
+                                  'option',
+                                  { key: item.id, value: item.id },
+                                  `${item.name} (${item.user}@${item.host}:${item.port})${item.isDefault ? ' ★默认' : ''}${item.authMethods?.length ? ` · ${item.authMethods.join('/')}` : ''}`,
+                                )),
+                              )
+                            : h(
+                                'p',
+                                { className: 'rd-sub' },
+                                '已检测到凭据中心（当前未解锁）：在左侧「凭据中心」主密码登录后点右上角刷新即可直接选用 SSH 主机，或在下方手动填写。',
+                              ),
+                        ),
+                        selectedAuthSsh
+                          ? h(
+                              'p',
+                              { className: 'rd-sub rd-mono' },
+                              `已选主机：${selectedAuthSsh.name} (${selectedAuthSsh.user}@${selectedAuthSsh.host}:${selectedAuthSsh.port}) · 密码/私钥将在服务端安全注入`,
+                            )
+                          : null,
+                      )
+                    : null,
+                  !selectedAuthSsh
+                    ? h(
+                        'div',
+                        { className: 'rd-grid-3' },
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, '目标主机 IP / 域名'),
+                          h('input', {
+                            className: 'rd-input rd-mono',
+                            value: sshHost,
+                            onChange: (e) => setSshHost(e.target.value),
+                            placeholder: '192.168.1.10',
+                          }),
+                        ),
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, 'SSH 端口'),
+                          h('input', {
+                            className: 'rd-input rd-mono',
+                            value: sshPort,
+                            onChange: (e) => setSshPort(e.target.value),
+                          }),
+                        ),
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, 'SSH 用户名'),
+                          h('input', {
+                            className: 'rd-input',
+                            value: sshUser,
+                            onChange: (e) => setSshUser(e.target.value),
+                          }),
+                        ),
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, 'SSH 密码（可选）'),
+                          h('input', {
+                            type: 'password',
+                            className: 'rd-input',
+                            value: sshPass,
+                            onChange: (e) => setSshPass(e.target.value),
+                          }),
+                        ),
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, '私钥路径（可选）'),
+                          h('input', {
+                            className: 'rd-input rd-mono',
+                            value: sshKey,
+                            onChange: (e) => setSshKey(e.target.value),
+                            placeholder: '~/.ssh/id_ed25519',
+                          }),
+                        ),
+                      )
+                    : null,
                   h(
                     'div',
                     { className: 'rd-actions' },
@@ -1990,7 +2093,7 @@ window.__ModuleLoader__.load({
                       {
                         type: 'button',
                         className: 'rd-btn',
-                        disabled: busy || !sshHost,
+                        disabled: busy || !effectiveSshReady,
                         onClick: () => handleSshAction('inspect'),
                       },
                       '检测服务端状态',
@@ -2000,7 +2103,7 @@ window.__ModuleLoader__.load({
                       {
                         type: 'button',
                         className: 'rd-btn rd-btn-primary',
-                        disabled: busy || !sshHost,
+                        disabled: busy || !effectiveSshReady,
                         onClick: () => handleSshAction('deploy'),
                       },
                       '远程部署服务端',
@@ -2054,7 +2157,7 @@ window.__ModuleLoader__.load({
                       {
                         type: 'button',
                         className: 'rd-btn',
-                        disabled: busy || !sshHost || !sshRegAccount || !sshRegPass,
+                        disabled: busy || !effectiveSshReady || !sshRegAccount || !sshRegPass,
                         onClick: () => handleSshAction('register'),
                       },
                       '通过 SSH 注册账号',

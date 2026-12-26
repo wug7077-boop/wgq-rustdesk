@@ -357,3 +357,108 @@ test('installer validates download URLs and Debian package magic header', () => 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('optional wgqAuth service integration: works decoupled when absent and injects SSH/account when unlocked', async () => {
+  // 1. Without wgqAuth -> sshProfileId returns 503 cleanly, manual mode unaffected
+  {
+    const handler = createRustDeskApiHandler({});
+    const res = makeMockRes();
+    await handler(
+      makeMockReq('POST', '/rustdesk/api/ssh/inspect', { sshProfileId: 'ssh-1' }),
+      res,
+      { id: 'peer-1' },
+    );
+    assert.equal(res.status, 503);
+    assert.equal(res.json().code, 'AUTH_UNAVAILABLE');
+  }
+
+  // 2. With unlocked wgqAuth -> injects SSH credentials via env + temp key file, and account credentials into login
+  const capturedCli = [];
+  const capturedLogins = [];
+  let tempKeyCleaned = false;
+
+  const mockAuth = {
+    version: 1,
+    getStatus: () => ({ version: 1, state: 'unlocked', unlocked: true, expiresAt: Date.now() + 60000 }),
+    listSshHosts: () => [
+      { id: 's1', name: 'Prod Cloud', host: '203.0.113.10', port: 2222, user: 'ubuntu', authMethods: ['key'], isDefault: true },
+      { id: 's2', name: 'Backup Cloud', host: '203.0.113.20', port: 22, user: 'root', authMethods: ['password'], isDefault: false },
+    ],
+    listAccounts: () => [
+      { id: 'a1', name: 'RD Main', service: 'rustdesk', endpoint: 'http://203.0.113.10:21114', username: 'admin', matchTier: 'exact-service' },
+      { id: 'a2', name: 'Generic Ops', service: 'generic', endpoint: 'http://203.0.113.20:21114', username: 'ops', matchTier: 'generic-compatible' },
+    ],
+    resolveSshHost: async (id, meta) => {
+      assert.equal(meta.consumer, '@wgq/dsh-rustdesk');
+      assert.equal(meta.origin, 'ui');
+      return {
+        id,
+        host: '203.0.113.10',
+        port: 2222,
+        user: 'ubuntu',
+        privateKey: '-----BEGIN TEST KEY-----\nSECRET\n-----END TEST KEY-----',
+        passphrase: 'key-pass-secret',
+      };
+    },
+    resolveAccount: async (id, meta) => {
+      assert.equal(meta.consumer, '@wgq/dsh-rustdesk');
+      return {
+        id,
+        service: 'generic',
+        endpoint: 'http://203.0.113.20:21114',
+        username: 'ops',
+        password: 'acc-pass-secret',
+      };
+    },
+    withTempKeyFile: async (_pem, fn) => {
+      const fakePath = '/tmp/mock-ephemeral-key';
+      try {
+        return await fn(fakePath);
+      } finally {
+        tempKeyCleaned = true;
+      }
+    },
+  };
+
+  const mockCtx = { get: (k) => (k === 'wgqAuth' ? mockAuth : undefined) };
+  const handler = createRustDeskApiHandler(mockCtx, {
+    runRustDeskCli: async (args, opts) => {
+      capturedCli.push({ args, extraEnv: opts.extraEnv });
+      return { ok: true, data: { deployed: true }, error: null };
+    },
+    loginSharedSession: async (params) => {
+      capturedLogins.push(params);
+      return { ok: true, mode: 'cli-ipc', sharedWithDesktop: true, data: { ok: true }, error: null };
+    },
+  });
+
+  // SSH deploy with sshProfileId
+  const resSsh = makeMockRes();
+  await handler(
+    makeMockReq('POST', '/rustdesk/api/ssh/deploy', { sshProfileId: 's1' }),
+    resSsh,
+    { id: 'peer-1' },
+  );
+  assert.equal(resSsh.status, 200);
+  assert.equal(resSsh.json().injectedFromAuthHub, true);
+  assert.equal(tempKeyCleaned, true);
+  assert.equal(capturedCli.length, 1);
+  assert.ok(capturedCli[0].args.includes('--host') && capturedCli[0].args.includes('203.0.113.10'));
+  assert.ok(capturedCli[0].args.includes('--key-path') && capturedCli[0].args.includes('/tmp/mock-ephemeral-key'));
+  assert.equal(capturedCli[0].extraEnv.RUSTDESK_SSH_PASSPHRASE, 'key-pass-secret');
+  assert.equal(JSON.stringify(capturedCli[0].args).includes('key-pass-secret'), false);
+
+  // Account login with generic compatible accountProfileId
+  const resLogin = makeMockRes();
+  await handler(
+    makeMockReq('POST', '/rustdesk/api/auth/login', { accountProfileId: 'a2' }),
+    resLogin,
+    { id: 'peer-1' },
+  );
+  assert.equal(resLogin.status, 200);
+  assert.equal(resLogin.json().injectedFromAuthHub, true);
+  assert.equal(capturedLogins.length, 1);
+  assert.equal(capturedLogins[0].server, 'http://203.0.113.20:21114');
+  assert.equal(capturedLogins[0].username, 'ops');
+  assert.equal(capturedLogins[0].password, 'acc-pass-secret');
+});

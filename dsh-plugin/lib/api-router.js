@@ -63,6 +63,58 @@ function getSubPath(reqUrl) {
 export function createRustDeskApiHandler(ctx, deps = {}) {
   const admitFn = deps.admitRequest || admitRequest;
   const resolveHandleFn = deps.resolveConnectionHandle || resolveConnectionHandle;
+  const runCliFn = deps.runRustDeskCli || runRustDeskCli;
+  const loginSharedFn = deps.loginSharedSession || loginSharedSession;
+
+  function resolveWgqAuth() {
+    if (!ctx || typeof ctx !== 'object') return null;
+    const svc = typeof ctx.get === 'function' ? ctx.get('wgqAuth') : ctx.wgqAuth;
+    if (!svc || typeof svc !== 'object' || svc.version !== 1 || typeof svc.getStatus !== 'function') {
+      return null;
+    }
+    return svc;
+  }
+
+  function buildAuthHubSnapshot() {
+    const auth = resolveWgqAuth();
+    if (!auth) {
+      return {
+        available: false,
+        state: 'unavailable',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    const st = auth.getStatus();
+    if (!st?.unlocked) {
+      return {
+        available: true,
+        state: st?.state || 'locked',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    return {
+      available: true,
+      state: st.state,
+      unlocked: true,
+      expiresAt: st.expiresAt || null,
+      sshHosts: typeof auth.listSshHosts === 'function'
+        ? auth.listSshHosts({ consumer: '@wgq/dsh-rustdesk' })
+        : [],
+      accounts: typeof auth.listAccounts === 'function'
+        ? auth.listAccounts({
+            consumer: '@wgq/dsh-rustdesk',
+            service: 'rustdesk',
+            requireFields: ['endpoint', 'username', 'password'],
+          })
+        : [],
+    };
+  }
 
   return async function handleRustDeskApi(req, res, peer) {
     // 1. Official DSH admission gate (fail-closed):
@@ -117,6 +169,7 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           clientConfigDir: clientCfg.configDir,
           pluginConfig: pluginCfg,
           downloads,
+          authHub: buildAuthHubSnapshot(),
         });
         return;
       }
@@ -244,17 +297,35 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         return;
       }
 
-      // POST /auth/login (bidirectional shared login with desktop client; password via stdin/body only)
+      // POST /auth/login (bidirectional shared login with desktop client; supports optional wgqAuth injection)
       if (method === 'POST' && pathname === '/auth/login') {
         const body = await readJsonBody(req);
-        const server = String(body.server || '').trim();
-        const username = String(body.username || '').trim();
-        const password = String(body.password || '');
+        let server = String(body.server || '').trim();
+        let username = String(body.username || '').trim();
+        let password = String(body.password || '');
+
+        const accountProfileId = String(body.accountProfileId || '').trim();
+        if (accountProfileId) {
+          const auth = resolveWgqAuth();
+          if (!auth || typeof auth.resolveAccount !== 'function') {
+            sendJson(res, 503, { ok: false, code: 'AUTH_UNAVAILABLE', error: '未检测到凭据中心插件 (@wgq/dsh-auth)' });
+            return;
+          }
+          const resolvedAcc = await auth.resolveAccount(accountProfileId, {
+            consumer: '@wgq/dsh-rustdesk',
+            purpose: 'account.login',
+            origin: 'ui',
+          });
+          server = server || String(resolvedAcc.endpoint || '').trim();
+          username = username || String(resolvedAcc.username || '').trim();
+          password = password || String(resolvedAcc.password || '');
+        }
+
         if (!server || !username || !password) {
-          sendJson(res, 400, { ok: false, error: '请填写服务端地址、用户名和密码' });
+          sendJson(res, 400, { ok: false, error: '请填写服务端地址、用户名和密码（或选择包含完整登录字段的凭据条目）' });
           return;
         }
-        const loginRes = await loginSharedSession({
+        const loginRes = await loginSharedFn({
           server,
           username,
           password,
@@ -265,6 +336,7 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           ok: loginRes.ok,
           mode: loginRes.mode || null,
           sharedWithDesktop: Boolean(loginRes.sharedWithDesktop),
+          injectedFromAuthHub: Boolean(accountProfileId),
           data: loginRes.data,
           session: sharedAuth?.session || null,
           error: loginRes.error,
@@ -424,45 +496,89 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         return;
       }
 
-      // SSH remote server inspect / deploy / register (secrets passed via env only)
+      // SSH remote server inspect / deploy / register (secrets passed via env only; supports optional wgqAuth injection)
       if (method === 'POST' && (pathname === '/ssh/inspect' || pathname === '/ssh/deploy' || pathname === '/ssh/register')) {
         const body = await readJsonBody(req);
-        const host = String(body.host || '').trim();
-        const sshPort = String(Number(body.port) || 22);
-        const sshUser = String(body.user || 'root').trim();
-        if (!host) {
-          sendJson(res, 400, { ok: false, error: '请填写目标服务器 IP 或域名' });
-          return;
-        }
         const subCmd = pathname.split('/').pop();
-        const args = ['server', subCmd, '--host', host, '--ssh-port', sshPort, '--user', sshUser, '--json'];
-        const extraEnv = {};
-        if (body.password) extraEnv.RUSTDESK_SSH_PASSWORD = String(body.password);
-        if (body.keyPath) args.push('--key-path', String(body.keyPath).trim());
-        if (body.passphrase) extraEnv.RUSTDESK_SSH_PASSPHRASE = String(body.passphrase);
+        let host = String(body.host || '').trim();
+        let sshPort = String(Number(body.port) || 22);
+        let sshUser = String(body.user || 'root').trim();
+        let sshPassword = body.password ? String(body.password) : '';
+        let sshKeyPath = body.keyPath ? String(body.keyPath).trim() : '';
+        let sshPrivateKey = '';
+        let sshPassphrase = body.passphrase ? String(body.passphrase) : '';
+        let authSvc = null;
 
-        if (subCmd === 'deploy') {
-          if (body.apiPort) args.push('--api-port', String(Number(body.apiPort)));
-          if (body.rdvPort) args.push('--rdv-port', String(Number(body.rdvPort)));
-          if (body.relayPort) args.push('--relay-port', String(Number(body.relayPort)));
-        }
-        if (subCmd === 'register') {
-          const account = String(body.account || '').trim();
-          const role = body.role === 'admin' ? 'admin' : 'user';
-          if (!account || !body.accountPassword) {
-            sendJson(res, 400, { ok: false, error: '请填写要注册的账号与密码' });
+        const sshProfileId = String(body.sshProfileId || '').trim();
+        if (sshProfileId) {
+          authSvc = resolveWgqAuth();
+          if (!authSvc || typeof authSvc.resolveSshHost !== 'function') {
+            sendJson(res, 503, { ok: false, code: 'AUTH_UNAVAILABLE', error: '未检测到凭据中心插件 (@wgq/dsh-auth)' });
             return;
           }
-          args.push('--account', account, '--role', role);
-          extraEnv.RUSTDESK_REGISTER_PASSWORD = String(body.accountPassword);
+          const resolvedSsh = await authSvc.resolveSshHost(sshProfileId, {
+            consumer: '@wgq/dsh-rustdesk',
+            purpose: `ssh.${subCmd}`,
+            origin: 'ui',
+          });
+          host = String(resolvedSsh.host || '').trim();
+          sshPort = String(Number(resolvedSsh.port) || 22);
+          sshUser = String(resolvedSsh.user || 'root').trim() || 'root';
+          sshPassword = resolvedSsh.password ? String(resolvedSsh.password) : '';
+          sshKeyPath = resolvedSsh.keyPath ? String(resolvedSsh.keyPath).trim() : '';
+          sshPrivateKey = resolvedSsh.privateKey ? String(resolvedSsh.privateKey) : '';
+          sshPassphrase = resolvedSsh.passphrase ? String(resolvedSsh.passphrase) : '';
         }
 
-        const resCli = await runRustDeskCli(args, {
-          ...cliOpts,
-          extraEnv,
-          timeoutMs: subCmd === 'deploy' ? 180000 : 30000,
+        if (!host) {
+          sendJson(res, 400, { ok: false, error: '请填写目标服务器 IP 或域名（或从凭据中心选择 SSH 主机）' });
+          return;
+        }
+
+        const executeWithKeyPath = async (effectiveKeyPath) => {
+          const args = ['server', subCmd, '--host', host, '--ssh-port', sshPort, '--user', sshUser, '--json'];
+          const extraEnv = {};
+          if (sshPassword) extraEnv.RUSTDESK_SSH_PASSWORD = sshPassword;
+          if (effectiveKeyPath) args.push('--key-path', effectiveKeyPath);
+          if (sshPassphrase) extraEnv.RUSTDESK_SSH_PASSPHRASE = sshPassphrase;
+
+          if (subCmd === 'deploy') {
+            if (body.apiPort) args.push('--api-port', String(Number(body.apiPort)));
+            if (body.rdvPort) args.push('--rdv-port', String(Number(body.rdvPort)));
+            if (body.relayPort) args.push('--relay-port', String(Number(body.relayPort)));
+          }
+          if (subCmd === 'register') {
+            const account = String(body.account || '').trim();
+            const role = body.role === 'admin' ? 'admin' : 'user';
+            if (!account || !body.accountPassword) {
+              return { validationError: '请填写要注册的账号与密码' };
+            }
+            args.push('--account', account, '--role', role);
+            extraEnv.RUSTDESK_REGISTER_PASSWORD = String(body.accountPassword);
+          }
+
+          return runCliFn(args, {
+            ...cliOpts,
+            extraEnv,
+            timeoutMs: subCmd === 'deploy' ? 180000 : 30000,
+          });
+        };
+
+        const resCli = !sshKeyPath && sshPrivateKey && typeof authSvc?.withTempKeyFile === 'function'
+          ? await authSvc.withTempKeyFile(sshPrivateKey, (tmpKeyPath) => executeWithKeyPath(tmpKeyPath))
+          : await executeWithKeyPath(sshKeyPath);
+
+        if (resCli?.validationError) {
+          sendJson(res, 400, { ok: false, error: resCli.validationError });
+          return;
+        }
+
+        sendJson(res, resCli.ok ? 200 : 400, {
+          ok: resCli.ok,
+          injectedFromAuthHub: Boolean(sshProfileId),
+          data: resCli.data,
+          error: resCli.error,
         });
-        sendJson(res, resCli.ok ? 200 : 400, { ok: resCli.ok, data: resCli.data, error: resCli.error });
         return;
       }
 
