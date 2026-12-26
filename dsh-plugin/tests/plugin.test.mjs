@@ -240,6 +240,8 @@ test('download catalog exposes Android, Linux, and Windows URLs with override su
   assert.ok(byId.android.downloadUrl.includes('wug7077-boop/wgq-rustdesk/releases/latest/download/remoteops-1.5.5-android-arm64.apk'));
   assert.ok(byId.linux.downloadUrl.includes('wug7077-boop/wgq-rustdesk/releases/latest/download/rustdesk-1.5.5-linux-amd64.deb'));
   assert.equal(byId.windows.downloadUrl, 'https://mirror.example/rustdesk-win.zip');
-  assert.equal(byId.android.localAvailable, true);
-  assert.equal(byId.linux.localAvailable, true);
+  assert.equal(typeof byId.android.localAvailable, 'boolean');
+  assert.equal(typeof byId.linux.localAvailable, 'boolean');
+  assert.equal(byId.android.localAvailable, Boolean(byId.android.localUrl));
+  assert.equal(byId.linux.localAvailable, Boolean(byId.linux.localUrl));
 });

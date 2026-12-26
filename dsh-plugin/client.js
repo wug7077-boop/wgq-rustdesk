@@ -1983,6 +1983,16 @@ window.__ModuleLoader__.load({
       } catch (err) {
         console.warn('[wgq-rustdesk] sidebar entry not registered:', err);
       }
+      try {
+        ctx.slots.inject('plugins.bundle.config', () =>
+          ctx.slots.register(
+            { name: 'plugins.bundle.config', key: '@wgq/dsh-rustdesk' },
+            RustDeskWorkbenchPanel,
+          ),
+        );
+      } catch (err) {
+        console.warn('[wgq-rustdesk] plugin manager slot not registered:', err);
+      }
     }
 
     return { inject: ['slots'], apply, RustDeskWorkbenchPanel };
