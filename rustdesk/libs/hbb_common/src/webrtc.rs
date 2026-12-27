@@ -157,12 +157,13 @@ const FRAG_END: u8 = 0;
 /// unauthenticated peer can make a receiver hold. Kept at parity with TCP on purpose: one session
 /// moves between both paths, so a transport-specific ceiling would kill it on the other one.
 const MAX_RECV_MESSAGE: usize = crate::bytes_codec::MAX_FRAME_LENGTH;
-// Four networks, not four names: webrtc-ice queries each URL from its own socket, so entries
-// sharing a host buy no redundancy - the two this list used to carry failed together, in the same
-// millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
-// entry is for networks that pass no other UDP port.
-static DEFAULT_ICE_SERVERS: [&str; 4] = [
+// Diverse STUN servers across global anycast, domestic China networks (fast direct reachability
+// when bypassing TUN proxies), and UDP/443 fallback. webrtc-ice queries them in parallel so the
+// fastest reachable server produces srflx candidates immediately.
+static DEFAULT_ICE_SERVERS: [&str; 6] = [
     "stun:stun.cloudflare.com:3478",
+    "stun:stun.miwifi.com:3478",
+    "stun:stun.chat.bilibili.com:3478",
     "stun:stun.l.google.com:19302",
     "stun:stun.antisip.com:3478",
     "stun:stun.nextcloud.com:443",
@@ -585,6 +586,19 @@ impl WebRTCStream {
             .ok_or_else(|| anyhow::anyhow!("WebRTC setup handoff was empty"))
     }
 
+    /// Filter out virtual/TUN/loopback/link-local IPs from WebRTC ICE gathering.
+    /// In addition to IPv6 `fe80::/10`, this blocks proxy TUN fake-IP ranges (`198.18.0.0/15`),
+    /// loopback, unspecified, and IPv4 link-local addresses so ICE binds real physical interfaces.
+    pub(crate) fn allow_ice_ip(ip: IpAddr) -> bool {
+        !crate::bypass_tun::is_virtual_or_tun_ip(ip)
+    }
+
+    /// Filter out virtual, container bridge, and TUN interfaces (`docker0`, `br-*`, `veth*`,
+    /// `virbr*`, `tun*`, and Linux `ARPHRD_NONE` TUN devices) from WebRTC ICE gathering.
+    pub(crate) fn allow_ice_interface(iface: &str) -> bool {
+        !crate::bypass_tun::is_tun_or_virtual_interface(iface)
+    }
+
     async fn new_inner(
         remote_endpoint: String,
         force_relay: bool,
@@ -639,13 +653,11 @@ impl WebRTCStream {
         if !remote_endpoint.is_empty() {
             s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
         }
-        // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
-        // gathering one never yields a candidate - only a failed bind and a warning per address.
-        // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
-        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-            IpAddr::V4(_) => true,
-        }));
+        // Filter out link-local, loopback, and proxy TUN fake-IPs (198.18.0.0/15) as well as
+        // container bridges (`docker0`, `br-*`, `veth*`, `virbr*`) and TUN devices so ICE binds
+        // physical interfaces directly without polluting candidates or routing through TUN.
+        s.set_ip_filter(Box::new(Self::allow_ice_ip));
+        s.set_interface_filter(Box::new(Self::allow_ice_interface));
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
         // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
@@ -1647,6 +1659,61 @@ mod tests {
     // Parsing is exercised through `parse_ice_servers`, never by rewriting the global
     // `ice-servers` option: `set_option` persists to the real config file and the tests share
     // one process, so mutating it raced every peer connection the loopback tests were building.
+    #[test]
+    fn test_webrtc_ice_ip_and_interface_filters() {
+        for blocked_ip in [
+            "198.18.0.0",
+            "198.18.0.1",
+            "198.19.255.254",
+            "127.0.0.1",
+            "169.254.10.20",
+            "0.0.0.0",
+            "fe80::1",
+            "::1",
+            "::",
+        ] {
+            let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
+            assert!(
+                !WebRTCStream::allow_ice_ip(ip),
+                "ICE must reject virtual/TUN/link-local IP {}",
+                blocked_ip
+            );
+        }
+        for allowed_ip in ["192.168.3.134", "10.0.0.8", "120.24.179.52", "2408:8207::1"] {
+            let ip: std::net::IpAddr = allowed_ip.parse().unwrap();
+            assert!(
+                WebRTCStream::allow_ice_ip(ip),
+                "ICE must allow physical/routable IP {}",
+                allowed_ip
+            );
+        }
+        for blocked_if in [
+            "lo",
+            "docker0",
+            "br-abc123",
+            "veth1234",
+            "virbr0",
+            "tun0",
+            "utun3",
+            "wintun0",
+            "clash",
+            "mihomo0",
+        ] {
+            assert!(
+                !WebRTCStream::allow_ice_interface(blocked_if),
+                "ICE must reject virtual/TUN interface {}",
+                blocked_if
+            );
+        }
+        for allowed_if in ["wlp130s0", "eth0", "enp129s0", "wlan0", "en0"] {
+            assert!(
+                WebRTCStream::allow_ice_interface(allowed_if),
+                "ICE must allow physical interface {}",
+                allowed_if
+            );
+        }
+    }
+
     #[test]
     fn test_webrtc_ice_server_list() {
         assert_eq!(

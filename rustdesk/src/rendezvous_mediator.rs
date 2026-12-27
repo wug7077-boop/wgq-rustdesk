@@ -63,7 +63,10 @@ const MAX_REPORTED_RELAYS: usize = 32;
 const REPORTED_RELAY_TTL: Duration = Duration::from_secs(600);
 
 fn requires_signaling_key_exchange(host: &str) -> bool {
-    crate::is_public(host) || !Config::get_option("key").trim().is_empty()
+    // Only RustDesk public servers initiate TCP KeyExchange on accept.
+    // Self-hosted open-source hbbs expects the first RendezvousMessage directly even when
+    // `Config::get_option("key")` is populated by account login for peer IdPk signing.
+    crate::is_public(host)
 }
 
 fn remember_reported_relay(relay_server: &str, now: Instant) {
@@ -1188,6 +1191,20 @@ impl RendezvousMediator {
             && !config::is_disable_tcp_listen();
         let relay_v4 = relay || (!punch_udp && !punch_tcp);
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
+        log::info!(
+            "handle_punch_hole from {:?}: udp_port={}, force_relay={}, local_proxy={}, tcp_symmetric={}, webrtc_offer={}, webrtc_viable={}, punch_udp={}, punch_tcp={}, punch_v6={}, relay_v4={}",
+            peer_addr,
+            ph.udp_port,
+            ph.force_relay,
+            local_proxy,
+            tcp_symmetric,
+            !ph.webrtc_sdp_offer.is_empty(),
+            webrtc_viable,
+            punch_udp,
+            punch_tcp,
+            punch_v6,
+            relay_v4,
+        );
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
         if punch_v6 {
@@ -1604,8 +1621,7 @@ async fn udp_nat_listen(
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        socket.connect(peer_addr).await?;
-        let init_packet = crate::punch_udp(socket.clone(), true).await?;
+        let init_packet = crate::punch_udp(socket.clone(), peer_addr, true).await?;
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
             Duration::from_millis(CONNECT_TIMEOUT as _),
@@ -2027,6 +2043,15 @@ mod tests {
             "expiring-relay.example:21117",
             expired
         ));
+    }
+
+    #[test]
+    fn signaling_key_exchange_only_required_for_public_servers() {
+        assert!(super::requires_signaling_key_exchange("rs-ny.rustdesk.com:21116"));
+        assert!(super::requires_signaling_key_exchange("rustdesk.com:21116"));
+        assert!(!super::requires_signaling_key_exchange("120.24.179.52:21116"));
+        assert!(!super::requires_signaling_key_exchange("192.168.3.10:21116"));
+        assert!(!super::requires_signaling_key_exchange("hbbs.example.com:21116"));
     }
 
     #[test]

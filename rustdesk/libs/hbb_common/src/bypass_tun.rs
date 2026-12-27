@@ -1,7 +1,7 @@
 use crate::config::{keys, option2bool, Config, LocalConfig};
 use serde_derive::Serialize;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,11 @@ use std::os::unix::io::RawFd;
 
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const REJECT_TTL: Duration = Duration::from_secs(30);
+/// Non-DNS UDP port (STUN 3478) used to probe whether Linux `SO_BINDTODEVICE`
+/// is permitted for non-53 traffic. Port 53 must NOT be used because Clash/Mihomo
+/// TUN policy routing often installs `not from all dport 53 lookup main`, which
+/// causes false positives on port 53 while blocking STUN/hbbs/P2P ports.
+pub const UDP_BYPASS_PROBE_PORT: u16 = 3478;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BypassApplyResult {
@@ -138,6 +143,7 @@ pub fn is_tun_or_virtual_iface_name(name: &str) -> bool {
         "tun",
         "tap",
         "utun",
+        "wintun",
         "wg",
         "tailscale",
         "zt",
@@ -156,6 +162,61 @@ pub fn is_tun_or_virtual_iface_name(name: &str) -> bool {
         "ppp",
     ];
     EXACT.contains(&n.as_str()) || PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// Returns true if an interface is a TUN/VPN or virtual/container bridge interface,
+/// checking both interface name patterns and (on Linux) kernel ARPHRD_NONE TUN devices
+/// whose names may be obfuscated (e.g. `_________`).
+pub fn is_tun_or_virtual_interface(name: &str) -> bool {
+    if is_tun_or_virtual_iface_name(name) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if is_linux_tun_iface(name, &[]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the preferred local bind address when Linux bypass_tun uses
+/// `SO_BINDTODEVICE` (without `SO_MARK`). Binding the physical NIC's IPv4 address
+/// instead of `0.0.0.0` avoids TUN policy-routing rules such as
+/// `from 0.0.0.0 iif lo lookup 2022`.
+pub fn rewrite_bind_addr_for_device_bypass(
+    requested: SocketAddr,
+    apply_res: BypassApplyResult,
+    phys_ip: Option<Ipv4Addr>,
+) -> SocketAddr {
+    if apply_res.device_applied
+        && !apply_res.mark_applied
+        && requested.is_ipv4()
+        && requested.ip().is_unspecified()
+    {
+        if let Some(ip) = phys_ip {
+            if !is_virtual_or_tun_ip(IpAddr::V4(ip)) {
+                return SocketAddr::new(IpAddr::V4(ip), requested.port());
+            }
+        }
+    }
+    requested
+}
+
+pub fn preferred_bind_addr_for_bypass(
+    requested: SocketAddr,
+    apply_res: BypassApplyResult,
+) -> SocketAddr {
+    let phys_ip = if apply_res.device_applied
+        && !apply_res.mark_applied
+        && requested.is_ipv4()
+        && requested.ip().is_unspecified()
+    {
+        primary_physical_interface().and_then(|(_, ip)| ip)
+    } else {
+        None
+    };
+    rewrite_bind_addr_for_device_bypass(requested, apply_res, phys_ip)
 }
 
 pub fn parse_fwmark_from_ip_rule_output(output: &str) -> Option<u32> {
@@ -538,13 +599,32 @@ fn set_so_bindtodevice(fd: RawFd, iface: &str) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_udp_bind_device_ok(iface: &str, target_ip: IpAddr) -> Result<(), io::Error> {
+fn probe_udp_bind_device_ok(
+    iface: &str,
+    phys_ip: Option<Ipv4Addr>,
+    target_ip: IpAddr,
+) -> Result<(), io::Error> {
     use std::os::unix::io::AsRawFd;
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    let sock = socket2::Socket::new(socket2::Domain::ipv4(), socket2::Type::dgram(), None)?;
     sock.set_nonblocking(true)?;
     set_so_bindtodevice(sock.as_raw_fd(), iface)?;
-    let probe_addr = std::net::SocketAddr::new(target_ip, 53);
-    match sock.send_to(&[0u8], probe_addr) {
+    let requested = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let device_res = BypassApplyResult {
+        applied: true,
+        device_applied: true,
+        ..Default::default()
+    };
+    let bind_addr = rewrite_bind_addr_for_device_bypass(requested, device_res, phys_ip);
+    if bind_addr != requested {
+        if sock.bind(&bind_addr.into()).is_err() {
+            sock.bind(&requested.into())?;
+        }
+    } else {
+        sock.bind(&requested.into())?;
+    }
+    let std_sock = sock.into_udp_socket();
+    let probe_addr = SocketAddr::new(target_ip, UDP_BYPASS_PROBE_PORT);
+    match std_sock.send_to(&[0u8], probe_addr) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
         Err(e) => Err(e),
@@ -567,7 +647,7 @@ fn apply_linux_fd(fd: RawFd, target_ip: Option<IpAddr>, is_udp: bool) -> BypassA
         }
     }
 
-    let (should_try, mark, iface, reject_recent, cached_udp_probe) = {
+    let (should_try, mark, iface, phys_ip, reject_recent, cached_udp_probe) = {
         let Ok(mut c) = CACHE.lock() else {
             return res;
         };
@@ -576,6 +656,7 @@ fn apply_linux_fd(fd: RawFd, target_ip: Option<IpAddr>, is_udp: bool) -> BypassA
         let active = !c.tun_interfaces.is_empty() || has_override;
         let mark = effective_fwmark_locked(&c);
         let iface = c.physical_iface.clone();
+        let phys_ip = c.physical_ip;
         let reject_recent = c
             .last_rejected_at
             .map(|t| t.elapsed() < REJECT_TTL)
@@ -584,7 +665,7 @@ fn apply_linux_fd(fd: RawFd, target_ip: Option<IpAddr>, is_udp: bool) -> BypassA
             .udp_probe_at
             .filter(|t| t.elapsed() < REJECT_TTL)
             .and_then(|_| c.udp_probe_ok);
-        (active, mark, iface, reject_recent, udp_probe)
+        (active, mark, iface, phys_ip, reject_recent, udp_probe)
     };
 
     if !should_try {
@@ -614,7 +695,7 @@ fn apply_linux_fd(fd: RawFd, target_ip: Option<IpAddr>, is_udp: bool) -> BypassA
                 let probe_ip = target_ip
                     .filter(|ip| ip.is_ipv4() && !is_virtual_or_tun_ip(*ip))
                     .unwrap_or(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)));
-                let outcome = probe_udp_bind_device_ok(&iface, probe_ip);
+                let outcome = probe_udp_bind_device_ok(&iface, phys_ip, probe_ip);
                 let ok = outcome.is_ok();
                 if let Ok(mut c) = CACHE.lock() {
                     c.udp_probe_at = Some(Instant::now());
@@ -725,7 +806,7 @@ pub fn detect_status() -> BypassTunStatus {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let (tuns, phys_iface, phys_ip, det_mark, eff_mark, reject_err, udp_err) = {
+        let (tuns, phys_iface, phys_ip_opt, phys_ip, det_mark, eff_mark, reject_err, udp_err) = {
             let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             refresh_cache_locked(&mut c);
             let eff = effective_fwmark_locked(&c);
@@ -740,6 +821,7 @@ pub fn detect_status() -> BypassTunStatus {
             (
                 c.tun_interfaces.clone(),
                 c.physical_iface.clone().unwrap_or_default(),
+                c.physical_ip,
                 c.physical_ip.map(|ip| ip.to_string()).unwrap_or_default(),
                 c.detected_fwmark,
                 eff,
@@ -752,27 +834,31 @@ pub fn detect_status() -> BypassTunStatus {
         let mut can_bind_device = false;
         let mut probe_err = udp_err.or(reject_err);
 
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            let fd = sock.as_raw_fd();
-            if let Some(m) = eff_mark {
-                if m != 0 {
-                    can_set_mark = set_so_mark(fd, m).is_ok();
+        if let Some(m) = eff_mark {
+            if m != 0 {
+                if let Ok(sock) =
+                    socket2::Socket::new(socket2::Domain::ipv4(), socket2::Type::dgram(), None)
+                {
+                    can_set_mark = set_so_mark(sock.as_raw_fd(), m).is_ok();
                 }
             }
-            if !phys_iface.is_empty() {
-                if set_so_bindtodevice(fd, &phys_iface).is_ok() {
-                    if can_set_mark {
-                        can_bind_device = true;
-                    } else {
-                        match probe_udp_bind_device_ok(
-                            &phys_iface,
-                            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
-                        ) {
-                            Ok(()) => can_bind_device = true,
-                            Err(e) => {
-                                probe_err = Some(e.to_string());
-                            }
-                        }
+        }
+        if !phys_iface.is_empty() {
+            if can_set_mark {
+                if let Ok(sock) =
+                    socket2::Socket::new(socket2::Domain::ipv4(), socket2::Type::dgram(), None)
+                {
+                    can_bind_device = set_so_bindtodevice(sock.as_raw_fd(), &phys_iface).is_ok();
+                }
+            } else {
+                match probe_udp_bind_device_ok(
+                    &phys_iface,
+                    phys_ip_opt,
+                    IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                ) {
+                    Ok(()) => can_bind_device = true,
+                    Err(e) => {
+                        probe_err = Some(e.to_string());
                     }
                 }
             }
@@ -951,6 +1037,114 @@ docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
             routes,
             vec![("eth0".to_owned(), 100), ("wlp1s0".to_owned(), 600)]
         );
+    }
+
+    #[test]
+    fn test_rewrite_bind_addr_for_device_bypass() {
+        let phys = Some(Ipv4Addr::new(192, 168, 3, 134));
+        let dev_only = BypassApplyResult {
+            applied: true,
+            device_applied: true,
+            ..Default::default()
+        };
+        let mark_applied = BypassApplyResult {
+            applied: true,
+            mark_applied: true,
+            device_applied: false,
+            android_applied: false,
+        };
+        let android_applied = BypassApplyResult {
+            applied: true,
+            android_applied: true,
+            ..Default::default()
+        };
+
+        // Rewrites 0.0.0.0:<port> to <phys_ip>:<port> when SO_BINDTODEVICE is active.
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("0.0.0.0:0".parse().unwrap(), dev_only, phys),
+            "192.168.3.134:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("0.0.0.0:21116".parse().unwrap(), dev_only, phys),
+            "192.168.3.134:21116".parse::<SocketAddr>().unwrap()
+        );
+
+        // Must NOT rewrite for SO_MARK, Android, inactive bypass, concrete IP, IPv6, or TUN IP.
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("0.0.0.0:0".parse().unwrap(), mark_applied, phys),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass(
+                "0.0.0.0:0".parse().unwrap(),
+                android_applied,
+                phys
+            ),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass(
+                "0.0.0.0:0".parse().unwrap(),
+                BypassApplyResult::default(),
+                phys
+            ),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("127.0.0.1:0".parse().unwrap(), dev_only, phys),
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("[::]:0".parse().unwrap(), dev_only, phys),
+            "[::]:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass(
+                "0.0.0.0:0".parse().unwrap(),
+                dev_only,
+                Some(Ipv4Addr::new(198, 18, 0, 1))
+            ),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            rewrite_bind_addr_for_device_bypass("0.0.0.0:0".parse().unwrap(), dev_only, None),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_udp_bypass_probe_port_is_not_dns_53() {
+        assert_ne!(UDP_BYPASS_PROBE_PORT, 53);
+        assert_eq!(UDP_BYPASS_PROBE_PORT, 3478);
+    }
+
+    #[test]
+    fn test_is_tun_or_virtual_iface_name() {
+        for virtual_if in [
+            "lo",
+            "docker0",
+            "br-1234abcd",
+            "veth0a1b2c",
+            "virbr0",
+            "tun0",
+            "utun4",
+            "wintun0",
+            "mihomo",
+            "clash-tun",
+        ] {
+            assert!(
+                is_tun_or_virtual_iface_name(virtual_if),
+                "{} should be treated as virtual/TUN",
+                virtual_if
+            );
+        }
+        for phys_if in ["wlp130s0", "enp129s0", "eth0", "wlan0", "en0"] {
+            assert!(
+                !is_tun_or_virtual_iface_name(phys_if),
+                "{} should be treated as physical",
+                phys_if
+            );
+        }
     }
 
     #[test]

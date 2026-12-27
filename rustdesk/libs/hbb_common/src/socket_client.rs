@@ -236,18 +236,40 @@ async fn test_target(target: &str) -> ResultType<SocketAddr> {
 }
 
 fn bind_direct_udp_socket(peer_addr: SocketAddr) -> ResultType<(Arc<UdpSocket>, bool)> {
-    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
-    let std_sock = std::net::UdpSocket::bind(local_addr)?;
-    std_sock.set_nonblocking(true)?;
-    #[allow(unused_mut)]
-    let mut bypassed = false;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        bypassed = crate::bypass_tun::apply_to_udp_fd(std_sock.as_raw_fd(), Some(peer_addr.ip()))
-            .applied;
+    let requested_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let domain = match requested_addr {
+        SocketAddr::V4(..) => socket2::Domain::ipv4(),
+        SocketAddr::V6(..) => socket2::Domain::ipv6(),
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::dgram(), None)?;
+    socket.set_nonblocking(true)?;
+    let apply_res = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            crate::bypass_tun::apply_to_udp_fd(socket.as_raw_fd(), Some(peer_addr.ip()))
+        }
+        #[cfg(not(unix))]
+        {
+            crate::bypass_tun::BypassApplyResult::default()
+        }
+    };
+    let bind_addr = crate::bypass_tun::preferred_bind_addr_for_bypass(requested_addr, apply_res);
+    if bind_addr != requested_addr {
+        if let Err(err) = socket.bind(&bind_addr.into()) {
+            log::debug!(
+                "bypass_tun direct UDP bind to {} failed ({}), falling back to {}",
+                bind_addr,
+                err,
+                requested_addr
+            );
+            socket.bind(&requested_addr.into())?;
+        }
+    } else {
+        socket.bind(&requested_addr.into())?;
     }
-    Ok((Arc::new(UdpSocket::from_std(std_sock)?), bypassed))
+    let std_sock = socket.into_udp_socket();
+    Ok((Arc::new(UdpSocket::from_std(std_sock)?), apply_res.applied))
 }
 
 #[inline]
@@ -282,21 +304,25 @@ pub async fn new_udp_for(
     target: &str,
     ms_timeout: u64,
 ) -> ResultType<(FramedSocket, TargetAddr<'static>)> {
-    let (ipv4, target) = if NetworkType::Direct == Config::get_network_type() {
+    let (ipv4, target_ip, target) = if NetworkType::Direct == Config::get_network_type() {
         let addr = test_target(target).await?;
-        (addr.is_ipv4(), addr.into_target_addr()?)
+        (addr.is_ipv4(), Some(addr.ip()), addr.into_target_addr()?)
     } else {
-        (true, target.into_target_addr()?)
+        (true, None, target.into_target_addr()?)
     };
     Ok((
-        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
+        new_udp(Config::get_any_listen_addr(ipv4), target_ip, ms_timeout).await?,
         target.to_owned(),
     ))
 }
 
-async fn new_udp<T: ToSocketAddrs>(local: T, ms_timeout: u64) -> ResultType<FramedSocket> {
+async fn new_udp<T: ToSocketAddrs>(
+    local: T,
+    target_ip: Option<std::net::IpAddr>,
+    ms_timeout: u64,
+) -> ResultType<FramedSocket> {
     match Config::get_socks() {
-        None => Ok(FramedSocket::new(local).await?),
+        None => Ok(FramedSocket::new_for_target(local, target_ip).await?),
         Some(conf) => {
             let socket = FramedSocket::new_proxy(
                 conf.proxy.as_str(),
@@ -320,7 +346,7 @@ pub async fn rebind_udp_for(
     let addr = test_target(target).await?;
     let v4 = addr.is_ipv4();
     Ok(Some((
-        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
+        FramedSocket::new_for_target(Config::get_any_listen_addr(v4), Some(addr.ip())).await?,
         addr.into_target_addr()?.to_owned(),
     )))
 }

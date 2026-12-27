@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use protobuf::Message;
 use socket2::{Domain, Socket, Type};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::{lookup_host, ToSocketAddrs, UdpSocket};
 use tokio_socks::{udp::Socks5UdpFramed, IntoTargetAddr, TargetAddr, ToProxyAddrs};
 use tokio_util::{codec::BytesCodec, udp::UdpFramed};
@@ -46,7 +46,12 @@ mod send_recovery_tests {
 }
 
 /// Creates and binds a nonblocking UDP socket with optional reuse and receive buffering.
-fn new_socket(addr: SocketAddr, reuse: bool, buf_size: usize) -> Result<Socket, std::io::Error> {
+fn new_socket(
+    addr: SocketAddr,
+    target_ip: Option<IpAddr>,
+    reuse: bool,
+    buf_size: usize,
+) -> Result<Socket, std::io::Error> {
     let socket = match addr {
         SocketAddr::V4(..) => Socket::new(Domain::ipv4(), Type::dgram(), None),
         SocketAddr::V6(..) => Socket::new(Domain::ipv6(), Type::dgram(), None),
@@ -73,12 +78,29 @@ fn new_socket(addr: SocketAddr, reuse: bool, buf_size: usize) -> Result<Socket, 
     if addr.is_ipv6() && addr.ip().is_unspecified() && addr.port() > 0 {
         socket.set_only_v6(false).ok();
     }
+    #[allow(unused_mut)]
+    let mut apply_res = crate::bypass_tun::BypassApplyResult::default();
     #[cfg(unix)]
     if addr.ip().is_unspecified() && addr.port() == 0 {
         use std::os::unix::io::AsRawFd;
-        crate::bypass_tun::apply_to_udp_fd(socket.as_raw_fd(), None);
+        apply_res = crate::bypass_tun::apply_to_udp_fd(socket.as_raw_fd(), target_ip);
     }
-    socket.bind(&addr.into())?;
+    #[cfg(not(unix))]
+    let _ = target_ip;
+    let bind_addr = crate::bypass_tun::preferred_bind_addr_for_bypass(addr, apply_res);
+    if bind_addr != addr {
+        if let Err(err) = socket.bind(&bind_addr.into()) {
+            log::debug!(
+                "bypass_tun UDP bind to {} failed ({}), falling back to {}",
+                bind_addr,
+                err,
+                addr
+            );
+            socket.bind(&addr.into())?;
+        }
+    } else {
+        socket.bind(&addr.into())?;
+    }
     Ok(socket)
 }
 
@@ -87,8 +109,24 @@ impl FramedSocket {
         Self::new_reuse(addr, false, 0).await
     }
 
+    pub async fn new_for_target<T: ToSocketAddrs>(
+        addr: T,
+        target_ip: Option<IpAddr>,
+    ) -> ResultType<Self> {
+        Self::new_reuse_for_target(addr, target_ip, false, 0).await
+    }
+
     pub async fn new_reuse<T: ToSocketAddrs>(
         addr: T,
+        reuse: bool,
+        buf_size: usize,
+    ) -> ResultType<Self> {
+        Self::new_reuse_for_target(addr, None, reuse, buf_size).await
+    }
+
+    pub async fn new_reuse_for_target<T: ToSocketAddrs>(
+        addr: T,
+        target_ip: Option<IpAddr>,
         reuse: bool,
         buf_size: usize,
     ) -> ResultType<Self> {
@@ -97,7 +135,7 @@ impl FramedSocket {
             .next()
             .context("could not resolve to any address")?;
         Ok(Self::Direct(UdpFramed::new(
-            UdpSocket::from_std(new_socket(addr, reuse, buf_size)?.into_udp_socket())?,
+            UdpSocket::from_std(new_socket(addr, target_ip, reuse, buf_size)?.into_udp_socket())?,
             BytesCodec::new(),
         )))
     }

@@ -2900,6 +2900,26 @@ const PUNCH_PROBE: [u8; 4] = *b"RDP?";
 const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
 
+/// Relative port offsets probed during IPv4 UDP hole punching:
+/// - `0` hits the rendezvous-observed port first (Cone NAT & legacy clients).
+/// - `+2` is the fixed point for two sequential `+1` Symmetric NATs: probe 0 (`+0`) consumes
+///   local NAT port `E+1`, so probe 1 (`+2`) allocates `E+2` and targets peer's `E+2`,
+///   colliding head-on.
+/// - The permutation `[0, 2, 5, 3, 6, 4, 1, -1]` collides on sequential `+1` Symmetric NATs
+///   for all small drift combinations `(0,0)`, `(0,1)`, `(1,0)`, `(1,1)`, while `+1` and `-1`
+///   cover Port-Restricted Cone <-> Symmetric (`+1`) and decrementing NATs.
+const PUNCH_PORT_OFFSETS: [i32; 8] = [0, 2, 5, 3, 6, 4, 1, -1];
+
+fn punch_probe_target(base: SocketAddr, offset: i32) -> Option<SocketAddr> {
+    let port = base.port() as i32 + offset;
+    if !(1..=u16::MAX as i32).contains(&port) {
+        return None;
+    }
+    let mut target = base;
+    target.set_port(port as u16);
+    Some(target)
+}
+
 fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     let mut packet = [0u8; PUNCH_PACKET_LEN];
     packet[..4].copy_from_slice(tag);
@@ -2914,33 +2934,57 @@ fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
-/// Punch until one of our own probes is acknowledged. Both ends run this identically - each
-/// probes, each answers the other's probes - and each returns only once a reply carrying its own
-/// transaction id comes back, the one thing that proves the pair carries traffic both ways.
+/// Punch until one of our own probes is acknowledged (or peer data arrives), then `connect()`
+/// the socket to the resolved peer address so KCP can use it directly.
 ///
-/// Returning is therefore a fact rather than a guess, which is what lets the caller stop instead
-/// of handing a dead socket to a transport whose only way to discover the truth is to time out.
+/// The caller MUST NOT pre-`connect()` the socket to `peer_addr`: on Symmetric NAT the peer's
+/// outbound packet arrives from a newly allocated external port (`E + delta`), which a
+/// pre-connected socket would drop in the kernel. Using `send_to`/`recv_from` lets us accept
+/// valid `RDP?`/`RDP!` packets from any port on `peer_addr.ip()`, lock the true peer address,
+/// and only call `socket.connect(resolved_peer)` once traversal is confirmed.
 ///
-/// A datagram that is neither probe nor acknowledgement is returned rather than dropped: it means
-/// the peer finished first and is already speaking KCP, whose SYN is never retransmitted.
+/// A datagram that is neither probe nor acknowledgement (from the locked or advertised peer) is
+/// returned rather than dropped: it means the peer finished first and is already speaking KCP,
+/// whose SYN is never retransmitted.
 ///
 /// Only the connector stops on its own acknowledgement, because only it has something to send
-/// next. An acknowledgement proves our probe came back, not that the peer's probe was answered -
-/// and after this returns nothing answers probes any more, since KCP's io loop drops anything
-/// shorter than its header. A listener that stopped here would go mute while a peer whose own
-/// probe or answer was lost - the normal state of a hole that is still opening - kept probing an
-/// endpoint that works, until it timed out. So the listener stops on the peer's first real packet.
+/// next. The listener keeps answering probes until the peer's first real KCP packet arrives.
 pub async fn punch_udp(
     socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
     listen: bool,
 ) -> ResultType<Option<bytes::BytesMut>> {
     let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
     let probe = punch_packet(&PUNCH_PROBE, tid);
     let mut data = [0u8; 1500];
-    // `connect` does not flush the receive queue, so the NAT test's extra replies are still in it.
-    while socket.try_recv(&mut data).is_ok() {}
+    // Drain stale datagrams left in the receive queue (e.g. extra TestNatResponse replies).
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let expected_peer_ip = hbb_common::try_into_v4(peer_addr).ip();
+    let offsets: &[i32] = if peer_addr.is_ipv6() {
+        &[0]
+    } else {
+        &PUNCH_PORT_OFFSETS
+    };
+    let mut resolved_peer: Option<SocketAddr> = None;
+    let mut probe_idx: usize = 0;
+
+    let next_probe_target = |resolved: Option<SocketAddr>, idx: &mut usize| -> SocketAddr {
+        if let Some(locked) = resolved {
+            return locked;
+        }
+        for _ in 0..offsets.len() {
+            let offset = offsets[*idx % offsets.len()];
+            *idx = idx.wrapping_add(1);
+            if let Some(target) = punch_probe_target(peer_addr, offset) {
+                return target;
+            }
+        }
+        peer_addr
+    };
 
     let mut retry_interval = Duration::from_millis(20);
+    const INITIAL_SWEEP_MAX_INTERVAL: Duration = Duration::from_millis(80);
     const MAX_INTERVAL: Duration = Duration::from_millis(200);
     // Both ends start within one rendezvous round trip of each other and the acknowledgement is
     // one peer round trip, so a pair that has not answered in this long is not going to. The old
@@ -2950,8 +2994,11 @@ pub async fn punch_udp(
     let mut probes_seen = 0u32;
     let mut acked = false;
     let mut recv_errors = 0u32;
-    socket.send(&probe).await.ok();
+
+    let first_target = next_probe_target(resolved_peer, &mut probe_idx);
+    socket.send_to(&probe, first_target).await.ok();
     probes_sent += 1;
+
     let tm = Instant::now();
     // Absolute instants, not relative sleeps: `select!` rebuilds every arm each iteration, so a
     // peer that keeps the receive side ready restarts a relative timer before it can fire. That
@@ -2963,15 +3010,25 @@ pub async fn punch_udp(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                bail!("UDP punch is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed");
+                bail!(
+                    "UDP punch to {peer_addr} (resolved: {resolved_peer:?}) is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed"
+                );
             }
             _ = tokio::time::sleep_until(next_probe) => {
-                socket.send(&probe).await.ok();
+                let target = next_probe_target(resolved_peer, &mut probe_idx);
+                socket.send_to(&probe, target).await.ok();
                 probes_sent += 1;
-                retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
+                if resolved_peer.is_none() && (probes_sent as usize) < offsets.len() {
+                    retry_interval = std::cmp::min(
+                        retry_interval.mul_f64(1.25),
+                        INITIAL_SWEEP_MAX_INTERVAL,
+                    );
+                } else {
+                    retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
+                }
                 next_probe = Instant::now() + retry_interval;
             }
-            res = socket.recv(&mut data) => match res {
+            res = socket.recv_from(&mut data) => match res {
                 Err(e) => {
                     // ICMP unreachable from the peer's NAT is expected while the hole forms and
                     // surfaces here as ConnectionReset/Refused; treat it as loss, MAX_TIME bounds
@@ -2982,12 +3039,17 @@ pub async fn punch_udp(
                     }
                     hbb_common::sleep(0.01).await;
                 }
-                Ok(n) => {
+                Ok((n, src)) => {
+                    if hbb_common::try_into_v4(src).ip() != expected_peer_ip || src.port() == 0 {
+                        continue;
+                    }
                     let ack = punch_tid(&data[..n], &PUNCH_ACK);
                     if ack == Some(tid) {
+                        resolved_peer = Some(src);
                         if !listen {
+                            socket.connect(src).await?;
                             log::debug!(
-                                "UDP punch confirmed in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                "UDP punch confirmed with {src} (advertised {peer_addr}) in {:?}, {probes_sent} probes sent, {probes_seen} received",
                                 tm.elapsed()
                             );
                             return Ok(None);
@@ -2995,13 +3057,28 @@ pub async fn punch_udp(
                         acked = true;
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                         probes_seen += 1;
-                        socket.send(&punch_packet(&PUNCH_ACK, peer_tid)).await.ok();
+                        let newly_locked = resolved_peer != Some(src);
+                        resolved_peer = Some(src);
+                        socket
+                            .send_to(&punch_packet(&PUNCH_ACK, peer_tid), src)
+                            .await
+                            .ok();
+                        // Immediately probe the newly discovered peer address so our own tid is
+                        // confirmed in 1 RTT instead of waiting for the next retry timer.
+                        if !acked && newly_locked {
+                            socket.send_to(&probe, src).await.ok();
+                            probes_sent += 1;
+                        }
                     } else if ack.is_none() && n > 0 {
-                        log::debug!(
-                            "UDP punch confirmed by {n} bytes of peer data in {:?}, {probes_sent} probes sent",
-                            tm.elapsed()
-                        );
-                        return Ok(Some(bytes::BytesMut::from(&data[..n])));
+                        let expected_data_peer = resolved_peer.unwrap_or(peer_addr);
+                        if src == expected_data_peer {
+                            socket.connect(src).await?;
+                            log::debug!(
+                                "UDP punch confirmed by {n} bytes of peer data from {src} (advertised {peer_addr}) in {:?}, {probes_sent} probes sent",
+                                tm.elapsed()
+                            );
+                            return Ok(Some(bytes::BytesMut::from(&data[..n])));
+                        }
                     }
                 }
             }
@@ -3185,7 +3262,6 @@ mod tests {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-        a.connect(b_addr).await.unwrap();
         b.connect(a_addr).await.unwrap();
         // Empty datagrams answer no probe and match no return branch, so they only feed the loop.
         // Sent well past the punch deadline so a restarted timer would show up as a long run.
@@ -3199,7 +3275,7 @@ mod tests {
             }
         });
         let start = Instant::now();
-        let res = punch_udp(Arc::new(a), false).await;
+        let res = punch_udp(Arc::new(a), b_addr, false).await;
         let elapsed = start.elapsed();
         flooder.abort();
         assert!(res.is_err(), "the punch should have timed out");
@@ -3207,6 +3283,191 @@ mod tests {
             elapsed < Duration::from_secs(6),
             "the punch ran for {elapsed:?}; its deadline did not hold"
         );
+    }
+
+    async fn bind_shifted_udp_port(start_port: u16, delta: u16) -> (UdpSocket, u16) {
+        for base in start_port..60000u16 {
+            let Some(shifted) = base.checked_add(delta) else {
+                break;
+            };
+            if let Ok(sock) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], shifted))).await {
+                return (sock, base);
+            }
+        }
+        panic!("could not find a free loopback UDP port from {start_port} with delta {delta}");
+    }
+
+    // Symmetric NAT shifts the peer's outbound source port to `E + delta` (not the `E` hbbs
+    // observed). Without early `connect()`, `punch_udp` must discover and lock the real peer
+    // address (`E + delta`), ignore stray packets from unrelated ports, and leave both sockets
+    // `connect()`ed to each other for KCP traffic.
+    #[tokio::test]
+    async fn test_udp_punch_dynamic_port_lock_without_early_connect() {
+        let (a_sock_raw, a_advertised_port) = bind_shifted_udp_port(32000, 1).await;
+        let (b_sock_raw, b_advertised_port) = bind_shifted_udp_port(34000, 2).await;
+        let a_sock = Arc::new(a_sock_raw);
+        let b_sock = Arc::new(b_sock_raw);
+        let a_real = a_sock.local_addr().unwrap();
+        let b_real = b_sock.local_addr().unwrap();
+        assert_eq!(a_real.port(), a_advertised_port + 1);
+        assert_eq!(b_real.port(), b_advertised_port + 2);
+
+        // Stray sender on another port simulating late TestNatResponse or wrong-tid ACK on same IP.
+        let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stray_target = b_real;
+        let stray_task = tokio::spawn(async move {
+            let bogus_ack = punch_packet(&PUNCH_ACK, 0xdead_beef_u64);
+            for _ in 0..5 {
+                let _ = stray.send_to(b"STRAY_DATA", stray_target).await;
+                let _ = stray.send_to(&bogus_ack, stray_target).await;
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let a_advertised = SocketAddr::from(([127, 0, 0, 1], a_advertised_port));
+        let b_advertised = SocketAddr::from(([127, 0, 0, 1], b_advertised_port));
+
+        let a_for_punch = a_sock.clone();
+        let b_for_punch = b_sock.clone();
+        let listener = tokio::spawn(async move { punch_udp(b_for_punch, a_advertised, true).await });
+        let connector = tokio::spawn(async move {
+            let res = punch_udp(a_for_punch.clone(), b_advertised, false).await?;
+            assert!(res.is_none());
+            // Send first KCP-like payload on the now-connected socket so listener finishes.
+            a_for_punch.send(b"KCP_SYN_PAYLOAD").await?;
+            Ok::<(), hbb_common::anyhow::Error>(())
+        });
+
+        connector.await.unwrap().expect("connector punch must succeed");
+        let init_pkt = listener
+            .await
+            .unwrap()
+            .expect("listener punch must succeed")
+            .expect("listener must receive first peer payload");
+        stray_task.abort();
+
+        assert_eq!(&init_pkt[..], b"KCP_SYN_PAYLOAD");
+        assert_eq!(a_sock.peer_addr().unwrap(), b_real);
+        assert_eq!(b_sock.peer_addr().unwrap(), a_real);
+
+        // Confirm connected sockets exchange traffic cleanly in both directions
+        // (skipping any trailing 12-byte RDP?/RDP! probe already queued before KCP starts,
+        // which KcpStream::kcp_io likewise drops because it is shorter than KcpPacketHeader).
+        b_sock.send(b"KCP_ACK_PAYLOAD").await.unwrap();
+        let mut buf = [0u8; 64];
+        let payload = loop {
+            let n = timeout(1000, a_sock.recv(&mut buf)).await.unwrap().unwrap();
+            if punch_tid(&buf[..n], &PUNCH_PROBE).is_some()
+                || punch_tid(&buf[..n], &PUNCH_ACK).is_some()
+            {
+                continue;
+            }
+            break buf[..n].to_vec();
+        };
+        assert_eq!(&payload[..], b"KCP_ACK_PAYLOAD");
+    }
+
+    // Two sequential `+1` Symmetric NATs allocate a new external port for every new destination
+    // `(dst_ip, dst_port)` and enforce strict 5-tuple filtering. Verify that `PUNCH_PORT_OFFSETS`
+    // achieves a head-on fixed-point collision for both zero-drift `(0,0)` and single-flow drift
+    // `(0,1)`, `(1,0)`, `(1,1)` scenarios, as well as Port-Restricted Cone <-> Symmetric (`+1`).
+    #[test]
+    fn test_udp_punch_symmetric_plus_one_fixed_point_collision() {
+        use std::collections::{HashMap, HashSet};
+
+        struct SequentialSymmetricNat {
+            next_port: u16,
+            // dst_port -> allocated external src_port
+            mappings: HashMap<u16, u16>,
+        }
+
+        impl SequentialSymmetricNat {
+            fn new(advertised_port: u16, drift: u16) -> Self {
+                Self {
+                    next_port: advertised_port + 1 + drift,
+                    mappings: HashMap::new(),
+                }
+            }
+
+            fn send_to(&mut self, dst_port: u16) -> u16 {
+                *self.mappings.entry(dst_port).or_insert_with(|| {
+                    let allocated = self.next_port;
+                    self.next_port += 1;
+                    allocated
+                })
+            }
+
+            fn allows_incoming(&self, peer_src_port: u16, local_ext_port: u16) -> bool {
+                self.mappings.get(&peer_src_port) == Some(&local_ext_port)
+            }
+        }
+
+        let base_a = SocketAddr::from(([120, 86, 38, 137], 23573));
+        let base_b = SocketAddr::from(([112, 97, 243, 104], 41200));
+
+        // 1) Sequential +1 Symmetric <-> Sequential +1 Symmetric across drift pairs.
+        for (drift_a, drift_b) in [(0u16, 0u16), (0, 1), (1, 0), (1, 1)] {
+            let mut nat_a = SequentialSymmetricNat::new(base_a.port(), drift_a);
+            let mut nat_b = SequentialSymmetricNat::new(base_b.port(), drift_b);
+            let mut hit = None;
+
+            for cycle in 0..2 {
+                for &offset in &PUNCH_PORT_OFFSETS {
+                    let dst_b = punch_probe_target(base_b, offset).unwrap().port();
+                    let src_a = nat_a.send_to(dst_b);
+                    if nat_b.allows_incoming(src_a, dst_b) {
+                        hit = Some((src_a, dst_b, cycle));
+                        break;
+                    }
+
+                    let dst_a = punch_probe_target(base_a, offset).unwrap().port();
+                    let src_b = nat_b.send_to(dst_a);
+                    if nat_a.allows_incoming(src_b, dst_a) {
+                        hit = Some((dst_a, src_b, cycle));
+                        break;
+                    }
+                }
+                if hit.is_some() {
+                    break;
+                }
+            }
+
+            assert!(
+                hit.is_some(),
+                "expected Symmetric(+1) <-> Symmetric(+1) collision for drift ({drift_a}, {drift_b})"
+            );
+            if drift_a == 0 && drift_b == 0 {
+                let (port_a, port_b, cycle) = hit.unwrap();
+                assert_eq!(cycle, 0);
+                assert_eq!(port_a, base_a.port() + 2);
+                assert_eq!(port_b, base_b.port() + 2);
+            }
+        }
+
+        // 2) Sequential +1 Symmetric (A) <-> Port-Restricted Cone (B)
+        let mut nat_a = SequentialSymmetricNat::new(base_a.port(), 0);
+        let mut cone_b_opened: HashSet<u16> = HashSet::new();
+        let mut cone_hit = None;
+        for _cycle in 0..2 {
+            for &offset in &PUNCH_PORT_OFFSETS {
+                let dst_b = punch_probe_target(base_b, offset).unwrap().port();
+                let src_a = nat_a.send_to(dst_b);
+                if dst_b == base_b.port() && cone_b_opened.contains(&src_a) {
+                    cone_hit = Some((src_a, dst_b));
+                    break;
+                }
+                let dst_a = punch_probe_target(base_a, offset).unwrap().port();
+                cone_b_opened.insert(dst_a);
+                if nat_a.allows_incoming(base_b.port(), dst_a) {
+                    cone_hit = Some((dst_a, base_b.port()));
+                    break;
+                }
+            }
+            if cone_hit.is_some() {
+                break;
+            }
+        }
+        assert_eq!(cone_hit, Some((base_a.port() + 1, base_b.port())));
     }
 
     #[test]

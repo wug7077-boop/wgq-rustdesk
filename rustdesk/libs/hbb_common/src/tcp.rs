@@ -113,13 +113,13 @@ pub(crate) fn new_socket_with_bypass(
         std::net::SocketAddr::V4(..) => TcpSocket::new_v4()?,
         std::net::SocketAddr::V6(..) => TcpSocket::new_v6()?,
     };
-    let mut bypass_applied = false;
+    #[allow(unused_mut)]
+    let mut apply_res = crate::bypass_tun::BypassApplyResult::default();
     #[cfg(unix)]
     if try_bypass {
         if let Some(target_addr) = target {
             use std::os::unix::io::AsRawFd;
-            let res = crate::bypass_tun::apply_to_tcp_fd(socket.as_raw_fd(), target_addr.ip());
-            bypass_applied = res.applied;
+            apply_res = crate::bypass_tun::apply_to_tcp_fd(socket.as_raw_fd(), target_addr.ip());
         }
     }
     #[cfg(not(unix))]
@@ -133,8 +133,21 @@ pub(crate) fn new_socket_with_bypass(
         socket.set_reuseport(true).ok();
         socket.set_reuseaddr(true).ok();
     }
-    socket.bind(addr)?;
-    Ok((socket, bypass_applied))
+    let bind_addr = crate::bypass_tun::preferred_bind_addr_for_bypass(addr, apply_res);
+    if bind_addr != addr {
+        if let Err(err) = socket.bind(bind_addr) {
+            log::debug!(
+                "bypass_tun TCP bind to {} failed ({}), falling back to {}",
+                bind_addr,
+                err,
+                addr
+            );
+            socket.bind(addr)?;
+        }
+    } else {
+        socket.bind(addr)?;
+    }
+    Ok((socket, apply_res.applied))
 }
 
 impl FramedStream {

@@ -677,27 +677,12 @@ impl Client {
         }
     }
 
-    /// UDP-NAT-test wait when the TCP clock is implausible (see TCP_RTT_PLAUSIBLE_MIN). The
-    /// normal bound is `rtt / 2`: the test has been running since before the TCP connect, so on
-    /// a network where TCP RTT ~ UDP RTT its response has already landed. A transparent TCP
-    /// proxy — a TUN-mode VPN on the host, or a redirect-mode proxy on the LAN gateway (soft
-    /// router), which fakes the handshake for every device behind it — breaks that by answering
-    /// in ~3ms while the real UDP round trip is hundreds of ms: the window collapsed to ~1.5ms,
-    /// udp_port stayed 0, and UDP punch never ran on such networks. The wait still exits the instant the port
-    /// arrives, so a genuinely nearby server (LAN hbbs) pays nothing; only UDP-dead networks
-    /// wait out the full grace, and only on this round — the pure-TCP fallback round never
-    /// waits. Sized as a ceiling on real-world rendezvous RTTs plus one 20ms retransmit
-    /// (intercontinental ~300ms); paths slower than that lose UDP punch under a proxy, which
-    /// is today's behavior, not a regression.
+    /// Floor for the UDP-NAT-test wait window. The wait exits within 1ms the instant the port
+    /// arrives, so a low-latency server pays nothing; only UDP-dead networks wait out the full
+    /// grace, and only on the preferred round — the pure-TCP fallback round never waits.
+    /// Guarantees enough time even when a TUN VPN / transparent gateway proxy fakes a ~3ms TCP
+    /// handshake or when mobile 4G/5G UDP jitter lags behind TCP.
     const UDP_NAT_TEST_GRACE: Duration = Duration::from_millis(400);
-
-    /// Below this, the measured TCP connect time is not a believable WAN round trip — it was
-    /// answered inside the LAN (host TUN proxy, gateway transparent proxy, or a genuinely local
-    /// server) — and must not be used to size the UDP window.
-    /// Generous on purpose: over-triggering costs nothing (the wait exits on arrival, and a
-    /// UDP-dead round loses to the racing fallback anyway), while a tight bound would let a
-    /// busy proxy's occasional ~80ms handshake slip through and silently drop UDP punch.
-    const TCP_RTT_PLAUSIBLE_MIN: Duration = Duration::from_millis(100);
 
     /// Delay before re-sending an ICE candidate over the rendezvous route once. The hop to the
     /// peer can be UDP (the controlled side's mediator channel), so a candidate can be lost in
@@ -894,8 +879,12 @@ impl Client {
         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
         let udp_nat_wait_from = Instant::now();
         let mut exchanged = false;
-        let require_kx =
-            crate::is_public(&rendezvous_server) || !Config::get_option("key").trim().is_empty();
+        // Only RustDesk public servers initiate TCP KeyExchange on accept.
+        // Self-hosted open-source hbbs does not send KeyExchange on accept even when
+        // `Config::get_option("key")` is populated by account login (for licence_key and
+        // peer IdPk/DTLS verification), so running `secure_tcp_required` against self-hosted
+        // hbbs blocks 30s and silently drops both UDP and WebRTC punching.
+        let require_kx = crate::is_public(&rendezvous_server);
         if carries_offer && require_kx {
             match secure_tcp_required(&mut socket, &key).await {
                 Ok(()) => exchanged = true,
@@ -918,14 +907,10 @@ impl Client {
         // that has already arrived is taken at once.
         if let Some(udp) = udp.1.as_ref().filter(|_| !legacy_secure) {
             let tm = udp_nat_wait_from;
-            // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
-            // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
-            // handshake, not the server), so fall back to the flat grace; otherwise trust it.
-            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
-                Self::UDP_NAT_TEST_GRACE
-            } else {
-                rtt / 2
-            };
+            // Always allow at least `UDP_NAT_TEST_GRACE` (exits within 1ms the instant the port
+            // arrives) so neither low-RTT TUN/gateway TCP proxies nor mobile 4G/5G UDP jitter
+            // truncate the UDP NAT test before `TestNatResponse` returns.
+            let udp_nat_wait = (rtt / 2).max(Self::UDP_NAT_TEST_GRACE);
             loop {
                 let port = *udp.lock().unwrap();
                 if port > 0 {
@@ -997,6 +982,7 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
+        let mut peer_addr_v6: Option<SocketAddr> = None;
         'punch_attempts: for i in 1..=3 {
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
@@ -1051,20 +1037,15 @@ impl Client {
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
-                            if udp_nat_port > 0 && ph.is_udp && s.is_some() {
-                                if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
-                                    udp.0 = Some(s);
-                                }
+                            if udp_nat_port > 0 && ph.is_udp {
+                                udp.0 = s;
                             }
                             let s = ipv6.0.take();
                             if !ph.socket_addr_v6.is_empty() && s.is_some() {
                                 let addr = AddrMangle::decode(&ph.socket_addr_v6);
                                 if addr.port() > 0 {
-                                    if let Some(s) = s {
-                                        allow_err!(s.connect(addr).await);
-                                        ipv6.0 = Some(s);
-                                    }
+                                    peer_addr_v6 = Some(addr);
+                                    ipv6.0 = s;
                                 }
                             }
                             log::info!("{} Hole Punched {} = {}", punch_type, peer, peer_addr);
@@ -1082,21 +1063,20 @@ impl Client {
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
-                                if s.connect(addr).await.is_ok() {
-                                    connect_futures.push(
-                                        async move {
-                                            let (conn, kcp, typ) = udp_nat_connect(
-                                                s,
-                                                "UDP/IPv6",
-                                                CONNECT_TIMEOUT,
-                                                ipv6_bypass_tun,
-                                            )
-                                            .await?;
-                                            Ok((conn, kcp, typ, true))
-                                        }
-                                        .boxed(),
-                                    );
-                                }
+                                connect_futures.push(
+                                    async move {
+                                        let (conn, kcp, typ) = udp_nat_connect(
+                                            s,
+                                            addr,
+                                            "UDP/IPv6",
+                                            CONNECT_TIMEOUT,
+                                            ipv6_bypass_tun,
+                                        )
+                                        .await?;
+                                        Ok((conn, kcp, typ, true))
+                                    }
+                                    .boxed(),
+                                );
                             }
                         }
                         signed_id_pk = rr.pk().into();
@@ -1410,7 +1390,7 @@ impl Client {
                 interface,
                 udp.0,
                 udp_bypass_tun,
-                ipv6.0,
+                ipv6.0.zip(peer_addr_v6),
                 ipv6_bypass_tun,
                 webrtc_for_connect,
                 webrtc_bridge_stop,
@@ -1441,7 +1421,7 @@ impl Client {
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
         udp_bypass_tun: bool,
-        udp_socket_v6: Option<Arc<UdpSocket>>,
+        udp_socket_v6: Option<(Arc<UdpSocket>, SocketAddr)>,
         ipv6_bypass_tun: bool,
         webrtc_offerer: Option<WebRTCStream>,
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
@@ -1519,19 +1499,25 @@ impl Client {
         if let Some(udp_socket_nat) = udp_socket_nat {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout, udp_bypass_tun)
-                            .await?;
+                    let (conn, kcp, typ) = udp_nat_connect(
+                        udp_socket_nat,
+                        peer,
+                        "UDP",
+                        connect_timeout,
+                        udp_bypass_tun,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
             );
         }
-        if let Some(udp_socket_v6) = udp_socket_v6 {
+        if let Some((udp_socket_v6, peer_v6)) = udp_socket_v6 {
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ) = udp_nat_connect(
                         udp_socket_v6,
+                        peer_v6,
                         "UDP/IPv6",
                         connect_timeout,
                         ipv6_bypass_tun,
@@ -5549,11 +5535,12 @@ async fn test_udp_uat(
 #[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
     typ: &'static str,
     ms_timeout: u64,
     bypass_tun: bool,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
-    crate::punch_udp(socket.clone(), false)
+    crate::punch_udp(socket.clone(), peer_addr, false)
         .await
         .map_err(|err| {
             log::debug!("{err}");
