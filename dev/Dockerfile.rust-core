@@ -1,0 +1,100 @@
+# Layer 1: Rust core & network / protocol development image
+# Used for: hbb_common, rustdesk Rust core (--features linux-pkg-config), rustdesk-server
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUST_TOOLCHAIN=stable
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    g++ \
+    gcc \
+    git \
+    iproute2 \
+    iputils-ping \
+    libaom-dev \
+    libasound2-dev \
+    libclang-dev \
+    libdbus-1-dev \
+    libgl-dev \
+    libgstreamer-plugins-base1.0-dev \
+    libgstreamer1.0-dev \
+    libgtk-3-dev \
+    libopus-dev \
+    libpam0g-dev \
+    libpulse-dev \
+    libssl-dev \
+    libunwind-dev \
+    libva-dev \
+    libvdpau-dev \
+    libvpx-dev \
+    libx11-dev \
+    libx11-xcb-dev \
+    libxcb-randr0-dev \
+    libxcb-shape0-dev \
+    libxcb-xfixes0-dev \
+    libxcursor-dev \
+    libxdo-dev \
+    libxext-dev \
+    libxfixes-dev \
+    libxft-dev \
+    libxi-dev \
+    libxinerama-dev \
+    libxmu-dev \
+    libxrandr-dev \
+    libxrender-dev \
+    libxss-dev \
+    libxt-dev \
+    libxtst-dev \
+    libxxf86vm-dev \
+    libyuv-dev \
+    make \
+    nasm \
+    ninja-build \
+    perl \
+    pkg-config \
+    unzip \
+    wget \
+    yasm \
+    zip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ubuntu's libyuv-dev does not always ship a pkg-config .pc file; provide one so
+# `--features linux-pkg-config` can link system libyuv without compiling vcpkg.
+RUN if ! pkg-config --exists libyuv; then \
+        mkdir -p /usr/lib/x86_64-linux-gnu/pkgconfig && \
+        printf '%s\n' \
+            'prefix=/usr' \
+            'exec_prefix=${prefix}' \
+            'libdir=${prefix}/lib/x86_64-linux-gnu' \
+            'includedir=${prefix}/include' \
+            '' \
+            'Name: libyuv' \
+            'Description: YUV conversion and scaling library' \
+            'Version: 0.0.1888' \
+            'Libs: -L${libdir} -lyuv' \
+            'Cflags: -I${includedir}' \
+            > /usr/lib/x86_64-linux-gnu/pkgconfig/libyuv.pc; \
+    fi
+
+# Install Rust toolchain into /opt so arbitrary host UIDs can execute cargo/rustc
+# while mounting a writable Cargo registry/git cache at /cache/cargo.
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+    && rustup component add rustfmt clippy \
+    && chmod -R a+rX /opt/rustup /opt/cargo \
+    && mkdir -p /cache/cargo /cache/pub-cache /cache/gradle /workspace \
+    && chmod -R 777 /cache
+
+ENV CARGO_HOME=/cache/cargo \
+    LIBCLANG_PATH=/usr/lib/llvm-18/lib
+
+WORKDIR /workspace

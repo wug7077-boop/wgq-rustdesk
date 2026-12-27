@@ -1,0 +1,70 @@
+# Layer 3: Android APK build image
+# (Layer 2 + JDK 17 + Android SDK 36 + NDK r28c + cargo-ndk + vcpkg arm64-android static codecs)
+FROM wgq-rustdesk-dev:linux-flutter
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ANDROID_CMDLINE_TOOLS_REV=11076708
+ARG ANDROID_COMPILE_SDK=36
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG ANDROID_NDK_VERSION=28.2.13676358
+ARG CARGO_NDK_VERSION=3.1.2
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-17-jdk-headless \
+    protobuf-compiler \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    ANDROID_NDK_ROOT=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    NDK_HOME=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    GRADLE_USER_HOME=/cache/gradle \
+    PATH=/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/flutter/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Install Android Rust target and cargo-ndk into read-only /opt/cargo
+RUN CARGO_HOME=/opt/cargo rustup target add aarch64-linux-android \
+    && CARGO_HOME=/opt/cargo cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked \
+    && chmod -R a+rX /opt/rustup /opt/cargo
+
+# Install Android SDK cmdline-tools, platform 36, build-tools, and NDK r28c
+RUN mkdir -p /opt/android-sdk/cmdline-tools \
+    && curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_REV}_latest.zip" \
+        -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools \
+    && mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm -f /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --licenses >/dev/null || true \
+    && sdkmanager \
+        "platform-tools" \
+        "platforms;android-${ANDROID_COMPILE_SDK}" \
+        "build-tools;${ANDROID_BUILD_TOOLS}" \
+        "ndk;${ANDROID_NDK_VERSION}" \
+    && flutter precache --android \
+    && chmod -R a+rX /opt/android-sdk /opt/flutter
+
+# Pre-build static arm64-android codec libraries + cpu-features (ndk_compat) via vcpkg
+RUN /opt/vcpkg/vcpkg --disable-metrics install \
+        --overlay-ports=/opt/vcpkg-overlays/ports \
+        --overlay-triplets=/opt/vcpkg-overlays/triplets \
+        libvpx:arm64-android libyuv:arm64-android opus:arm64-android aom:arm64-android cpu-features:arm64-android \
+    && ls -la /opt/vcpkg/installed/arm64-android/lib/ \
+    && rm -rf /opt/vcpkg/buildtrees /opt/vcpkg/downloads /opt/vcpkg/packages \
+    && chmod -R a+rX /opt/vcpkg
+
+# Pre-install common Android SDK platform versions required by Flutter plugins
+RUN yes | sdkmanager --licenses >/dev/null || true \
+    && sdkmanager \
+        "platforms;android-31" \
+        "platforms;android-33" \
+        "platforms;android-34" \
+        "platforms;android-35" \
+        "build-tools;34.0.0" \
+    && chmod -R a+rX /opt/android-sdk
+
+RUN sdkmanager "platforms;android-30" "platforms;android-32" \
+    && chmod -R a+rX /opt/android-sdk
+
+WORKDIR /workspace
