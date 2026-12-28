@@ -11,6 +11,37 @@ import path from 'node:path';
 
 export const DEFAULT_REPO = 'wug7077-boop/wgq-rustdesk';
 export const DEFAULT_VERSION = '1.5.5';
+export const DEFAULT_ETDECK_URL = 'http://127.0.0.1:18510';
+export const DEFAULT_EASYTIER_ENDPOINT = '127.0.0.1:22118';
+
+const DIRECT_ENDPOINT_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{1,5})$/;
+
+export function normalizeDirectEndpoint(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('-') || /[\s\r\n\0'"\\;$`|&<>]/.test(s)) return '';
+  const m = s.match(DIRECT_ENDPOINT_RE);
+  if (!m) return '';
+  const port = Number.parseInt(m[1], 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+  return s;
+}
+
+function sanitizeDeviceOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const devId = String(k || '').trim();
+    if (!devId) continue;
+    const val = String(v || '').trim();
+    if (val === '__off__') {
+      out[devId] = '__off__';
+    } else {
+      const norm = normalizeDirectEndpoint(val);
+      if (norm) out[devId] = norm;
+    }
+  }
+  return out;
+}
 
 export const ALLOWED_CLIENT_OPTIONS = [
   'enable-bypass-tun',
@@ -84,6 +115,12 @@ export function defaultPluginConfig() {
       linux: '',
       windows: '',
     },
+    easytier: {
+      enabled: true,
+      etdeckUrl: DEFAULT_ETDECK_URL,
+      defaultEndpoint: DEFAULT_EASYTIER_ENDPOINT,
+      deviceOverrides: {},
+    },
   };
 }
 
@@ -94,6 +131,11 @@ export function readPluginConfig(opts = {}) {
     if (!existsSync(file)) return defaults;
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
     if (!parsed || typeof parsed !== 'object') return defaults;
+    const etRaw = parsed.easytier && typeof parsed.easytier === 'object' ? parsed.easytier : {};
+    const etdeckUrl = typeof etRaw.etdeckUrl === 'string' && /^https?:\/\//i.test(etRaw.etdeckUrl.trim())
+      ? etRaw.etdeckUrl.trim().replace(/\/+$/, '')
+      : defaults.easytier.etdeckUrl;
+    const defaultEndpoint = normalizeDirectEndpoint(etRaw.defaultEndpoint) || defaults.easytier.defaultEndpoint;
     return {
       binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath.trim() : '',
       releaseRepo: typeof parsed.releaseRepo === 'string' && parsed.releaseRepo.trim()
@@ -107,6 +149,12 @@ export function readPluginConfig(opts = {}) {
         linux: typeof parsed.downloads?.linux === 'string' ? parsed.downloads.linux.trim() : '',
         windows: typeof parsed.downloads?.windows === 'string' ? parsed.downloads.windows.trim() : '',
       },
+      easytier: {
+        enabled: etRaw.enabled !== false,
+        etdeckUrl,
+        defaultEndpoint,
+        deviceOverrides: sanitizeDeviceOverrides(etRaw.deviceOverrides),
+      },
     };
   } catch {
     return defaults;
@@ -116,6 +164,37 @@ export function readPluginConfig(opts = {}) {
 export function writePluginConfig(patch, opts = {}) {
   const file = resolvePluginConfigPath(opts.env, opts.homedir);
   const current = readPluginConfig(opts);
+  const etPatch = patch.easytier && typeof patch.easytier === 'object' ? patch.easytier : null;
+  const nextEt = { ...current.easytier, deviceOverrides: { ...current.easytier.deviceOverrides } };
+  if (etPatch) {
+    if (etPatch.enabled !== undefined) nextEt.enabled = Boolean(etPatch.enabled);
+    if (etPatch.etdeckUrl !== undefined) {
+      const cleanUrl = String(etPatch.etdeckUrl || '').trim().replace(/\/+$/, '');
+      if (/^https?:\/\//i.test(cleanUrl)) nextEt.etdeckUrl = cleanUrl;
+    }
+    if (etPatch.defaultEndpoint !== undefined) {
+      const cleanEp = normalizeDirectEndpoint(etPatch.defaultEndpoint);
+      if (cleanEp) nextEt.defaultEndpoint = cleanEp;
+    }
+    if (etPatch.deviceOverrides && typeof etPatch.deviceOverrides === 'object') {
+      nextEt.deviceOverrides = sanitizeDeviceOverrides(etPatch.deviceOverrides);
+    }
+    if (etPatch.setDeviceOverride && typeof etPatch.setDeviceOverride === 'object') {
+      const devId = String(etPatch.setDeviceOverride.deviceId || '').trim();
+      const rawEp = String(etPatch.setDeviceOverride.endpoint || '').trim();
+      if (devId) {
+        if (!rawEp) {
+          delete nextEt.deviceOverrides[devId];
+        } else if (rawEp === '__off__') {
+          nextEt.deviceOverrides[devId] = '__off__';
+        } else {
+          const clean = normalizeDirectEndpoint(rawEp);
+          if (!clean) throw new Error(`无效的直连地址 (${rawEp})，请使用 ip:端口 格式（如 127.0.0.1:22118）`);
+          nextEt.deviceOverrides[devId] = clean;
+        }
+      }
+    }
+  }
   const next = {
     binaryPath: patch.binaryPath !== undefined ? String(patch.binaryPath || '').trim() : current.binaryPath,
     releaseRepo: patch.releaseRepo !== undefined && String(patch.releaseRepo).trim()
@@ -135,6 +214,7 @@ export function writePluginConfig(patch, opts = {}) {
         ? String(patch.downloads.windows || '').trim()
         : current.downloads.windows,
     },
+    easytier: nextEt,
   };
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;

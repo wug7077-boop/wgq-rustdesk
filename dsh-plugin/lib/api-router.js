@@ -6,14 +6,23 @@ import { createReadStream } from 'node:fs';
 import { admitRequest, resolveConnectionHandle } from './admission.js';
 import { runRustDeskCli } from './cli-bridge.js';
 import {
+  normalizeDirectEndpoint,
   readClientOptions,
   readPluginConfig,
   writeClientOptions,
   writePluginConfig,
 } from './config-store.js';
 import { getDownloadCatalog, resolveLocalArtifact } from './downloads.js';
+import {
+  probeEtdeckForwards,
+  resolveEasyTierDirectForDevice,
+} from './easytier-bridge.js';
 import { reinstallClient, uninstallClient } from './installer.js';
-import { inspectRuntimeStatus, performRuntimeAction } from './platform.js';
+import {
+  inspectRuntimeStatus,
+  launchDirectConnection,
+  performRuntimeAction,
+} from './platform.js';
 import {
   fetchSharedDevices,
   getSharedSession,
@@ -65,6 +74,8 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
   const resolveHandleFn = deps.resolveConnectionHandle || resolveConnectionHandle;
   const runCliFn = deps.runRustDeskCli || runRustDeskCli;
   const loginSharedFn = deps.loginSharedSession || loginSharedSession;
+  const probeEtdeckFn = deps.probeEtdeckForwards || probeEtdeckForwards;
+  const launchDirectFn = deps.launchDirectConnection || launchDirectConnection;
 
   function resolveWgqAuth() {
     if (!ctx || typeof ctx !== 'object') return null;
@@ -154,10 +165,11 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
 
       // GET /overview (lazy snapshot for dashboard — reads shared desktop auth)
       if (method === 'GET' && pathname === '/overview') {
-        const [runtime, sharedAuth, downloads] = await Promise.all([
+        const [runtime, sharedAuth, downloads, etSnap] = await Promise.all([
           inspectRuntimeStatus({ customPath: pluginCfg.binaryPath }),
           getSharedSession({ cliOpts }),
           getDownloadCatalog(pluginCfg, { includeSha256: false }),
+          probeEtdeckFn(pluginCfg.easytier?.etdeckUrl),
         ]);
         const clientCfg = readClientOptions();
         sendJson(res, 200, {
@@ -170,6 +182,54 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           pluginConfig: pluginCfg,
           downloads,
           authHub: buildAuthHubSnapshot(),
+          easytier: {
+            ...pluginCfg.easytier,
+            available: Boolean(etSnap?.available),
+            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
+            error: etSnap?.error || '',
+          },
+        });
+        return;
+      }
+
+      // PUT /easytier/config (configure default ip:port, etdeckUrl, enabled, or per-device direct endpoint)
+      if ((method === 'PUT' || method === 'PATCH' || method === 'POST') && pathname === '/easytier/config') {
+        const body = await readJsonBody(req);
+        const etPatch = {};
+        if (body.enabled !== undefined) etPatch.enabled = Boolean(body.enabled);
+        if (body.etdeckUrl !== undefined) {
+          const u = String(body.etdeckUrl || '').trim();
+          if (!/^https?:\/\//i.test(u)) {
+            sendJson(res, 400, { ok: false, error: 'etdeck 地址需以 http:// 或 https:// 开头' });
+            return;
+          }
+          etPatch.etdeckUrl = u;
+        }
+        if (body.defaultEndpoint !== undefined) {
+          const ep = normalizeDirectEndpoint(body.defaultEndpoint);
+          if (!ep) {
+            sendJson(res, 400, { ok: false, error: '默认直连地址格式无效，请使用 ip:端口（如 127.0.0.1:22118）' });
+            return;
+          }
+          etPatch.defaultEndpoint = ep;
+        }
+        if (body.deviceId !== undefined) {
+          etPatch.setDeviceOverride = {
+            deviceId: String(body.deviceId || '').trim(),
+            endpoint: String(body.endpoint ?? '').trim(),
+          };
+        }
+        const nextPlugin = writePluginConfig({ easytier: etPatch });
+        const etSnap = await probeEtdeckFn(nextPlugin.easytier?.etdeckUrl);
+        sendJson(res, 200, {
+          ok: true,
+          pluginConfig: nextPlugin,
+          easytier: {
+            ...nextPlugin.easytier,
+            available: Boolean(etSnap?.available),
+            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
+            error: etSnap?.error || '',
+          },
         });
         return;
       }
@@ -361,10 +421,24 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
       // GET /devices
       if (method === 'GET' && pathname === '/devices') {
         const onlineOnly = searchParams.get('online') === '1';
-        const resDev = await fetchSharedDevices({ onlineOnly, cliOpts });
+        const [resDev, etSnap] = await Promise.all([
+          fetchSharedDevices({ onlineOnly, cliOpts }),
+          probeEtdeckFn(pluginCfg.easytier?.etdeckUrl),
+        ]);
+        const rawDevices = Array.isArray(resDev.devices) ? resDev.devices : [];
+        const devices = rawDevices.map((d) => ({
+          ...d,
+          easytier_direct: resolveEasyTierDirectForDevice(d, pluginCfg.easytier, etSnap),
+        }));
         sendJson(res, resDev.ok ? 200 : 400, {
           ok: resDev.ok,
-          devices: resDev.devices || [],
+          devices,
+          easytier: {
+            ...pluginCfg.easytier,
+            available: Boolean(etSnap?.available),
+            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
+            error: etSnap?.error || '',
+          },
           data: resDev.data,
           error: resDev.error,
         });
@@ -376,14 +450,29 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         const body = await readJsonBody(req);
         const target = String(body.target || '').trim();
         const mode = String(body.mode || 'desktop').trim();
+        const directRaw = String(body.directEndpoint || '').trim();
         const allowedModes = new Set(['desktop', 'file', 'terminal', 'port-forward']);
-        if (!target || !allowedModes.has(mode)) {
+        if (!allowedModes.has(mode) || (!target && !directRaw)) {
           sendJson(res, 400, { ok: false, error: '无效的目标设备或连接模式' });
+          return;
+        }
+        if (directRaw) {
+          const cleanEp = normalizeDirectEndpoint(directRaw);
+          if (!cleanEp) {
+            sendJson(res, 400, { ok: false, error: `无效的直连地址 (${directRaw})，请使用 ip:端口 格式（如 127.0.0.1:22118）` });
+            return;
+          }
+          const launchRes = await launchDirectFn(cleanEp, mode, { customPath: pluginCfg.binaryPath });
+          sendJson(res, launchRes.ok ? 200 : 400, {
+            ok: launchRes.ok,
+            data: launchRes.data || null,
+            error: launchRes.error || null,
+          });
           return;
         }
         const args = ['connect', target, '--mode', mode, '--json'];
         if (body.relay) args.push('--relay');
-        const resCli = await runRustDeskCli(args, { ...cliOpts, timeoutMs: 15000 });
+        const resCli = await runCliFn(args, { ...cliOpts, timeoutMs: 15000 });
         sendJson(res, resCli.ok ? 200 : 400, {
           ok: resCli.ok,
           data: resCli.data,

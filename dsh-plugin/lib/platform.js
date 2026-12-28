@@ -261,6 +261,48 @@ export function spawnDetached(binary, args = [], extraEnv = {}) {
   return { spawned: true, pid: child.pid ?? null };
 }
 
+export async function launchDirectConnection(endpoint, mode = 'desktop', {
+  platform = process.platform,
+  env = process.env,
+  customPath = '',
+  spawnFn = spawnDetached,
+} = {}) {
+  const target = String(endpoint || '').trim();
+  if (!target || target.startsWith('-') || /[\s\r\n\0'"\\;$`|&<>]/.test(target)) {
+    return { ok: false, error: `无效的直连地址 (${endpoint})，请使用 ip:端口 格式（如 127.0.0.1:22118）` };
+  }
+  const flagMap = {
+    desktop: '--connect',
+    file: '--file-transfer',
+    'file-transfer': '--file-transfer',
+    terminal: '--terminal',
+    'port-forward': '--port-forward',
+  };
+  const flag = flagMap[mode];
+  if (!flag) {
+    return { ok: false, error: `不支持的连接模式: ${mode}` };
+  }
+  const binInfo = await discoverRustDeskBinary({ platform, env, customPath });
+  if (!binInfo.found || !binInfo.binary) {
+    return {
+      ok: false,
+      error: '本机尚未安装 RustDesk 客户端，请先在「客户端下载」页安装对应平台版本',
+    };
+  }
+  const res = spawnFn(binInfo.binary, [flag, target]);
+  return {
+    ok: true,
+    data: {
+      ok: true,
+      via: 'easytier',
+      endpoint: target,
+      mode,
+      binary: binInfo.binary,
+      pid: res?.pid ?? null,
+    },
+  };
+}
+
 export async function performRuntimeAction(action, {
   platform = process.platform,
   env = process.env,

@@ -11,6 +11,8 @@ import { apply as applyHost, name as pluginName } from '../index.js';
 import { admitRequest } from '../lib/admission.js';
 import { createRustDeskApiHandler } from '../lib/api-router.js';
 import {
+  DEFAULT_EASYTIER_ENDPOINT,
+  normalizeDirectEndpoint,
   parseTomlOptions,
   readClientOptions,
   readPluginConfig,
@@ -20,6 +22,10 @@ import {
   writePluginConfig,
 } from '../lib/config-store.js';
 import { getDownloadCatalog } from '../lib/downloads.js';
+import {
+  probeEtdeckForwards,
+  resolveEasyTierDirectForDevice,
+} from '../lib/easytier-bridge.js';
 import { isValidDebFile, validateDownloadUrl } from '../lib/installer.js';
 import {
   getCandidateBinaries,
@@ -461,4 +467,112 @@ test('optional wgqAuth service integration: works decoupled when absent and inje
   assert.equal(capturedLogins[0].server, 'http://203.0.113.20:21114');
   assert.equal(capturedLogins[0].username, 'ops');
   assert.equal(capturedLogins[0].password, 'acc-pass-secret');
+});
+
+test('EasyTier direct-connect linkage: default 127.0.0.1:22118, editable ip:port, etdeck probe, and GUI direct launch', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rd-et-link-'));
+  const prevCfgEnv = process.env.DSH_RUSTDESK_CONFIG;
+  process.env.DSH_RUSTDESK_CONFIG = path.join(tmpDir, 'rustdesk-plugin.json');
+
+  try {
+    // 1. Default config & endpoint validation
+    const cfg0 = readPluginConfig();
+    assert.equal(cfg0.easytier.enabled, true);
+    assert.equal(cfg0.easytier.defaultEndpoint, DEFAULT_EASYTIER_ENDPOINT);
+    assert.equal(cfg0.easytier.defaultEndpoint, '127.0.0.1:22118');
+    assert.equal(normalizeDirectEndpoint('127.0.0.1:22118'), '127.0.0.1:22118');
+    assert.equal(normalizeDirectEndpoint('10.144.144.10:21118'), '10.144.144.10:21118');
+    assert.equal(normalizeDirectEndpoint('[::1]:22118'), '[::1]:22118');
+    assert.equal(normalizeDirectEndpoint('--evil'), '');
+    assert.equal(normalizeDirectEndpoint('127.0.0.1:99999'), '');
+    assert.equal(normalizeDirectEndpoint('127.0.0.1:22118; rm -rf /'), '');
+
+    // 2. probeEtdeckForwards converts 0.0.0.0 bind to 127.0.0.1 and flags active RustDesk forwards
+    const etSnap = await probeEtdeckForwards('http://127.0.0.1:18510', {
+      fetchJson: async () => ({
+        ok: true,
+        data: {
+          items: [
+            {
+              server: {
+                id: 'srv_1',
+                name: 'aliyun',
+                networkName: 'wgq-mesh',
+                localAutoRestoreForwards: true,
+                localPortForwards: [
+                  { proto: 'tcp', bindAddr: '0.0.0.0:22118', dstAddr: '10.144.144.11:21118', comment: 'rustdesk-admin-wuguoqiang-RedmiBook' },
+                ],
+              },
+              runner: { running: true },
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(etSnap.available, true);
+    assert.equal(etSnap.forwards.length, 1);
+    assert.equal(etSnap.forwards[0].connectAddr, '127.0.0.1:22118');
+    assert.equal(etSnap.forwards[0].active, true);
+    assert.equal(etSnap.forwards[0].isRustDesk, true);
+
+    // 3. Auto-match device by hostname, override, and __off__
+    const autoMatch = resolveEasyTierDirectForDevice(
+      { device_id: '111222333', hostname: 'wuguoqiang-RedmiBook' },
+      cfg0.easytier,
+      etSnap,
+    );
+    assert.equal(autoMatch.active, true);
+    assert.equal(autoMatch.endpoint, '127.0.0.1:22118');
+    assert.equal(autoMatch.source, 'etdeck-auto');
+
+    // 4. Router: PUT /easytier/config updates defaultEndpoint + per-device override, POST /devices/connect launches direct GUI
+    const launchedDirect = [];
+    const handler = createRustDeskApiHandler(
+      {},
+      {
+        admitRequest: () => ({ ok: true }),
+        probeEtdeckForwards: async () => etSnap,
+        launchDirectConnection: async (endpoint, mode) => {
+          launchedDirect.push({ endpoint, mode });
+          return { ok: true, data: { via: 'easytier', endpoint, mode, pid: 4242 } };
+        },
+      },
+    );
+
+    const resCfg = makeMockRes();
+    await handler(
+      makeMockReq('PUT', '/rustdesk/api/easytier/config', {
+        defaultEndpoint: '127.0.0.1:22119',
+        deviceId: '111222333',
+        endpoint: '10.144.144.11:21118',
+      }),
+      resCfg,
+      { id: 'peer-1' },
+    );
+    assert.equal(resCfg.status, 200);
+    assert.equal(resCfg.json().easytier.defaultEndpoint, '127.0.0.1:22119');
+    assert.equal(resCfg.json().easytier.deviceOverrides['111222333'], '10.144.144.11:21118');
+
+    const resBad = makeMockRes();
+    await handler(
+      makeMockReq('POST', '/rustdesk/api/devices/connect', { directEndpoint: '--bad-arg', mode: 'desktop' }),
+      resBad,
+      { id: 'peer-1' },
+    );
+    assert.equal(resBad.status, 400);
+
+    const resConn = makeMockRes();
+    await handler(
+      makeMockReq('POST', '/rustdesk/api/devices/connect', { directEndpoint: '127.0.0.1:22118', mode: 'desktop' }),
+      resConn,
+      { id: 'peer-1' },
+    );
+    assert.equal(resConn.status, 200);
+    assert.equal(resConn.json().data.via, 'easytier');
+    assert.deepEqual(launchedDirect, [{ endpoint: '127.0.0.1:22118', mode: 'desktop' }]);
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.DSH_RUSTDESK_CONFIG;
+    else process.env.DSH_RUSTDESK_CONFIG = prevCfgEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
