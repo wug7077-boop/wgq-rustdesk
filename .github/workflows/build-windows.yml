@@ -77,7 +77,7 @@ jobs:
 
   build-windows-x64:
     needs: [generate-bridge]
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 90
     env:
       VCPKG_ROOT: C:\vcpkg
