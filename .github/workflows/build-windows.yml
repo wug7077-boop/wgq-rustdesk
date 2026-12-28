@@ -15,7 +15,68 @@ permissions:
   contents: write
 
 jobs:
+  generate-bridge:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@v4
+
+      - name: Install codegen prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config
+
+      - name: Install Rust 1.75.0
+        uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          components: rustfmt
+
+      - name: Install Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Cache flutter_rust_bridge_codegen
+        id: cache-frb
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-expand
+            ~/.cargo/bin/flutter_rust_bridge_codegen
+          key: frb-codegen-linux-1.80.1-expand-1.0.95-rust1.75
+
+      - name: Install flutter_rust_bridge_codegen
+        if: steps.cache-frb.outputs.cache-hit != 'true'
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+
+      - name: Generate flutter_rust_bridge files
+        working-directory: rustdesk
+        run: |
+          (cd flutter && flutter pub get --enforce-lockfile)
+          flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          sed -i "s/ffi.NativeFunction<ffi.Bool Function(DartPort/ffi.NativeFunction<ffi.Uint8 Function(DartPort/g" \
+            flutter/lib/generated_bridge.dart
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-artifact
+          path: |
+            rustdesk/src/bridge_generated.rs
+            rustdesk/src/bridge_generated.io.rs
+            rustdesk/flutter/lib/generated_bridge.dart
+            rustdesk/flutter/lib/generated_bridge.freezed.dart
+
   build-windows-x64:
+    needs: [generate-bridge]
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -26,6 +87,12 @@ jobs:
     steps:
       - name: Checkout monorepo
         uses: actions/checkout@v4
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: rustdesk
 
       - name: Install Rust 1.75.0
         uses: dtolnay/rust-toolchain@1.75.0
@@ -56,10 +123,15 @@ jobs:
           }
           & C:\vcpkg\vcpkg.exe install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
 
-      - name: Download Sciter / Windows runtime DLLs & build Rust + Flutter
+      - name: Build Rust & Flutter Windows x64
         shell: pwsh
         working-directory: rustdesk
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Test-Path "src/bridge_generated.rs") -or !(Test-Path "flutter/lib/generated_bridge.dart")) {
+            throw "flutter_rust_bridge files missing after artifact download"
+          }
           $env:VCPKG_ROOT = "C:\vcpkg"
           Push-Location libs/virtual_display/dylib
           cargo build --locked --release
@@ -69,7 +141,7 @@ jobs:
             throw "librustdesk.dll not produced"
           }
           Push-Location flutter
-          flutter pub get
+          flutter pub get --enforce-lockfile
           flutter build windows --release
           Pop-Location
           Copy-Item "target/release/deps/dylib_virtual_display.dll" "flutter/build/windows/x64/runner/Release/" -Force
