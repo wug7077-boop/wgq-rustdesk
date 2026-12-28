@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_REPO = 'wug7077-boop/wgq-rustdesk';
-export const DEFAULT_VERSION = '1.5.5';
+export const DEFAULT_VERSION = '1.5.6';
 export const DEFAULT_ETDECK_URL = 'http://127.0.0.1:18510';
 export const DEFAULT_EASYTIER_ENDPOINT = '127.0.0.1:22118';
 

@@ -2300,7 +2300,7 @@ window.__ModuleLoader__.load({
                         className: 'rd-input rd-mono',
                         value: dlAndroid,
                         onChange: (e) => setDlAndroid(e.target.value),
-                        placeholder: 'https://.../remoteops-1.5.5-android-arm64.apk',
+                        placeholder: 'https://.../remoteops-1.5.6-android-arm64.apk',
                       }),
                     ),
                     h(
@@ -2311,7 +2311,7 @@ window.__ModuleLoader__.load({
                         className: 'rd-input rd-mono',
                         value: dlLinux,
                         onChange: (e) => setDlLinux(e.target.value),
-                        placeholder: 'https://.../rustdesk-1.5.5-linux-amd64.deb',
+                        placeholder: 'https://.../rustdesk-1.5.6-linux-amd64.deb',
                       }),
                     ),
                     h(
@@ -2322,7 +2322,7 @@ window.__ModuleLoader__.load({
                         className: 'rd-input rd-mono',
                         value: dlWindows,
                         onChange: (e) => setDlWindows(e.target.value),
-                        placeholder: 'https://.../rustdesk-1.5.5-windows-x64.zip',
+                        placeholder: 'https://.../rustdesk-1.5.6-windows-x64.zip',
                       }),
                     ),
                   ),
@@ -2693,7 +2693,7 @@ window.__ModuleLoader__.load({
               'summary',
               { className: 'rd-intro-summary' },
               h('span', null, '关于「远程桌面」插件与架构说明'),
-              h('span', { className: 'rd-badge rd-badge-subtle' }, 'v1.5.5 · 点击展开/收起'),
+              h('span', { className: 'rd-badge rd-badge-subtle' }, 'v1.5.6 · 点击展开/收起'),
             ),
             h(
               'div',
@@ -2777,8 +2777,8 @@ window.__ModuleLoader__.load({
                           value: pkgSourceUrl,
                           onChange: (e) => setPkgSourceUrl(e.target.value),
                           placeholder: runtime.platform === 'win32'
-                            ? 'https://.../rustdesk-1.5.5-windows-x64.zip'
-                            : 'https://.../rustdesk-1.5.5-linux-amd64.deb',
+                            ? 'https://.../rustdesk-1.5.6-windows-x64.zip'
+                            : 'https://.../rustdesk-1.5.6-linux-amd64.deb',
                         }),
                       )
                     : null,

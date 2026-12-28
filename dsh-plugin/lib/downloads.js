@@ -65,6 +65,7 @@ export const PLATFORM_SPECS = {
     releaseAsset: `remoteops-${DEFAULT_VERSION}-android-arm64.apk`,
     mimeType: 'application/vnd.android.package-archive',
     localCandidates: [
+      path.join(REPO_ROOT, 'rustdesk', `remoteops-${DEFAULT_VERSION}-android-arm64.apk`),
       path.join(REPO_ROOT, 'rustdesk', 'flutter', 'build', 'app', 'outputs', 'flutter-apk', 'app-arm64-v8a-release.apk'),
     ],
     installHint: '支持 Android 8.0+ 手机/平板（纯账号零 Key、Workbench UI、左上角连接模式浮层）',
@@ -79,7 +80,7 @@ export const PLATFORM_SPECS = {
     localCandidates: [
       path.join(REPO_ROOT, 'rustdesk', `rustdesk-${DEFAULT_VERSION}.deb`),
     ],
-    installHint: 'Ubuntu / Debian：sudo dpkg -i rustdesk-1.5.5-linux-amd64.deb && sudo apt-get -f install',
+    installHint: `Ubuntu / Debian：sudo dpkg -i rustdesk-${DEFAULT_VERSION}-linux-amd64.deb && sudo apt-get -f install`,
   },
   windows: {
     id: 'windows',

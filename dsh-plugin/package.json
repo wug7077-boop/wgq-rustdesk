@@ -1,6 +1,6 @@
 {
   "name": "@wgq/dsh-rustdesk",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "private": false,
   "type": "module",
   "description": "跨平台远程桌面工作台：与桌面端双向共享登录鉴权、插件内一键卸载与重装客户端、零密钥账号互联及三端安装包下载。",

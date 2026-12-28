@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to attach Windows artifact to (optional, e.g. v1.5.5)'
+        description: 'Release tag to attach Windows artifact to (optional, e.g. v1.5.6)'
         required: false
-        default: 'v1.5.5'
+        default: 'v1.5.6'
   push:
     tags:
       - 'v*'
