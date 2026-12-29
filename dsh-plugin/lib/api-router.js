@@ -127,6 +127,19 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
     };
   }
 
+  function buildEasyTierPayload(etConfig, etSnap) {
+    const allForwards = Array.isArray(etSnap?.forwards) ? etSnap.forwards : [];
+    const rustdeskForwards = allForwards.filter((f) => Boolean(f?.isRustDesk));
+    return {
+      ...etConfig,
+      available: Boolean(etSnap?.available),
+      forwards: allForwards,
+      rustdeskForwards,
+      activeRustdeskCount: rustdeskForwards.filter((f) => Boolean(f?.active)).length,
+      error: etSnap?.error || '',
+    };
+  }
+
   return async function handleRustDeskApi(req, res, peer) {
     // 1. Official DSH admission gate (fail-closed):
     // - DSH 0.3.x `webServer.register({ auth: 'required' })` enforces `'webserver/authorize'`
@@ -182,12 +195,7 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           pluginConfig: pluginCfg,
           downloads,
           authHub: buildAuthHubSnapshot(),
-          easytier: {
-            ...pluginCfg.easytier,
-            available: Boolean(etSnap?.available),
-            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
-            error: etSnap?.error || '',
-          },
+          easytier: buildEasyTierPayload(pluginCfg.easytier, etSnap),
         });
         return;
       }
@@ -224,12 +232,7 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         sendJson(res, 200, {
           ok: true,
           pluginConfig: nextPlugin,
-          easytier: {
-            ...nextPlugin.easytier,
-            available: Boolean(etSnap?.available),
-            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
-            error: etSnap?.error || '',
-          },
+          easytier: buildEasyTierPayload(nextPlugin.easytier, etSnap),
         });
         return;
       }
@@ -301,12 +304,26 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
           ? writeClientOptions(body.clientOptions)
           : readClientOptions();
         const downloads = await getDownloadCatalog(nextPlugin);
+        let needsServiceRestart = false;
+        let runtime = null;
+        if (body.clientOptions && Object.prototype.hasOwnProperty.call(body.clientOptions, 'direct-server')) {
+          runtime = await inspectRuntimeStatus({ customPath: nextPlugin.binaryPath });
+          if (
+            runtime.serviceRunning
+            && runtime.directServerListening !== null
+            && runtime.directServerListening !== Boolean(nextClient.options['direct-server'])
+          ) {
+            needsServiceRestart = true;
+          }
+        }
         sendJson(res, 200, {
           ok: true,
           clientOptions: nextClient.options,
           clientConfigDir: nextClient.configDir,
           pluginConfig: nextPlugin,
           downloads,
+          needsServiceRestart,
+          ...(runtime ? { runtime } : {}),
         });
         return;
       }
@@ -433,12 +450,7 @@ export function createRustDeskApiHandler(ctx, deps = {}) {
         sendJson(res, resDev.ok ? 200 : 400, {
           ok: resDev.ok,
           devices,
-          easytier: {
-            ...pluginCfg.easytier,
-            available: Boolean(etSnap?.available),
-            forwards: Array.isArray(etSnap?.forwards) ? etSnap.forwards : [],
-            error: etSnap?.error || '',
-          },
+          easytier: buildEasyTierPayload(pluginCfg.easytier, etSnap),
           data: resDev.data,
           error: resDev.error,
         });

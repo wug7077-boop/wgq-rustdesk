@@ -9,7 +9,7 @@
  * terminates or disrupts the background RustDesk client or system tray.
  */
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -220,6 +220,7 @@ export async function inspectRuntimeStatus({
       serviceRunning: serviceProcessRunning,
       trayRunning,
       autostartTray: autostartEnabled,
+      directServerListening: null,
       decoupledFromDsh: true,
     };
   }
@@ -234,6 +235,7 @@ export async function inspectRuntimeStatus({
   const systemdActive = sysRes.ok && sysRes.stdout.trim() === 'active';
   const serviceRunning = systemdActive || svcProc.ok;
   const trayRunning = trayProc.ok;
+  const directServerListening = isPortListeningLinux(21118);
 
   return {
     platform,
@@ -245,8 +247,35 @@ export async function inspectRuntimeStatus({
     serviceRunning,
     trayRunning,
     autostartTray: autostartEnabled,
+    directServerListening,
     decoupledFromDsh: true,
   };
+}
+
+/**
+ * Passive, zero-connection check for a listening TCP port on Linux via `/proc/net/tcp{,6}`.
+ * Avoids touching port 21118 over loopback (which would emit noisy `direct access` logs).
+ */
+export function isPortListeningLinux(port = 21118, procPaths = ['/proc/net/tcp', '/proc/net/tcp6']) {
+  const hexPort = Number(port).toString(16).toUpperCase().padStart(4, '0');
+  for (const procPath of procPaths) {
+    try {
+      if (!existsSync(procPath)) continue;
+      const lines = readFileSync(procPath, 'utf8').split('\n').slice(1);
+      for (const line of lines) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 4) continue;
+        const localAddr = cols[1] || '';
+        const state = (cols[3] || '').toUpperCase();
+        if (state === '0A' && localAddr.toUpperCase().endsWith(`:${hexPort}`)) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore procfs read errors
+    }
+  }
+  return false;
 }
 
 export function spawnDetached(binary, args = [], extraEnv = {}) {

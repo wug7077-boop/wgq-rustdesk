@@ -29,6 +29,7 @@ import {
 import { isValidDebFile, validateDownloadUrl } from '../lib/installer.js';
 import {
   getCandidateBinaries,
+  isPortListeningLinux,
   isTrayAutostartEnabled,
   setTrayAutostart,
 } from '../lib/platform.js';
@@ -609,6 +610,109 @@ test('EasyTier direct-connect linkage: default 127.0.0.1:22118, editable ip:port
     assert.equal(resConn.status, 200);
     assert.equal(resConn.json().data.via, 'easytier');
     assert.deepEqual(launchedDirect, [{ endpoint: '127.0.0.1:22118', mode: 'desktop' }]);
+
+    // 5. Strategy round-trip: override -> __off__ -> empty string restores auto
+    const resOff = makeMockRes();
+    await handler(
+      makeMockReq('PUT', '/rustdesk/api/easytier/config', { deviceId: '111222333', endpoint: '__off__' }),
+      resOff,
+      { id: 'peer-1' },
+    );
+    assert.equal(resOff.status, 200);
+    assert.equal(resOff.json().easytier.deviceOverrides['111222333'], '__off__');
+
+    const resAuto = makeMockRes();
+    await handler(
+      makeMockReq('PUT', '/rustdesk/api/easytier/config', { deviceId: '111222333', endpoint: '' }),
+      resAuto,
+      { id: 'peer-1' },
+    );
+    assert.equal(resAuto.status, 200);
+    assert.equal(resAuto.json().easytier.deviceOverrides['111222333'], undefined);
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.DSH_RUSTDESK_CONFIG;
+    else process.env.DSH_RUSTDESK_CONFIG = prevCfgEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('direct-server option persists in RustDesk2.toml, rustdeskForwards filters out SSH/runtime, and client.js has no duplicate EasyTier blocks', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rd-et-redesign-'));
+  const prevCfgEnv = process.env.DSH_RUSTDESK_CONFIG;
+  process.env.DSH_RUSTDESK_CONFIG = path.join(tmpDir, 'rustdesk-plugin.json');
+
+  try {
+    // 1. direct-server writes to RustDesk2.toml (preserving other keys) and defaults false
+    const rdDir = path.join(tmpDir, 'rd-cfg');
+    mkdirSync(rdDir, { recursive: true });
+    writeFileSync(
+      path.join(rdDir, 'RustDesk2.toml'),
+      "rendezvous_server = '120.24.179.52'\n\n[options]\ncustom-rendezvous-server = '120.24.179.52'\n",
+      'utf8',
+    );
+    assert.equal(readClientOptions({ env: { RUSTDESK_CONFIG_DIR: rdDir } }).options['direct-server'], false);
+    const updated = writeClientOptions(
+      { 'direct-server': true, 'enable-udp-punch': true },
+      { env: { RUSTDESK_CONFIG_DIR: rdDir } },
+    );
+    assert.equal(updated.options['direct-server'], true);
+    assert.equal(updated.options['enable-udp-punch'], true);
+    const globalToml = readFileSync(path.join(rdDir, 'RustDesk2.toml'), 'utf8');
+    const localToml = readFileSync(path.join(rdDir, 'RustDesk_local.toml'), 'utf8');
+    assert.ok(globalToml.includes("direct-server = 'Y'"));
+    assert.ok(globalToml.includes("custom-rendezvous-server = '120.24.179.52'"));
+    assert.equal(localToml.includes('direct-server'), false, 'direct-server must stay in RustDesk2.toml only');
+
+    // 2. API router filters rustdeskForwards to isRustDesk only (excludes SSH :22 and runtime :6768)
+    const mixedSnap = {
+      available: true,
+      etdeckUrl: 'http://127.0.0.1:18510',
+      error: '',
+      forwards: [
+        { proto: 'tcp', bindAddr: '127.0.0.1:22118', connectAddr: '127.0.0.1:22118', dstAddr: '10.144.144.11:21118', dstPort: '21118', comment: 'rustdesk-RedmiBook', active: true, isRustDesk: true },
+        { proto: 'tcp', bindAddr: '127.0.0.1:22011', connectAddr: '127.0.0.1:22011', dstAddr: '10.144.144.11:22', dstPort: '22', comment: 'orca-redmibook-ssh', active: true, isRustDesk: false },
+        { proto: 'tcp', bindAddr: '127.0.0.1:16768', connectAddr: '127.0.0.1:16768', dstAddr: '10.144.144.11:6768', dstPort: '6768', comment: 'orca-redmibook-runtime', active: true, isRustDesk: false },
+      ],
+    };
+    const handler = createRustDeskApiHandler(
+      {},
+      {
+        admitRequest: () => ({ ok: true }),
+        probeEtdeckForwards: async () => mixedSnap,
+      },
+    );
+    const resCfg = makeMockRes();
+    await handler(
+      makeMockReq('PUT', '/rustdesk/api/easytier/config', { enabled: true }),
+      resCfg,
+      { id: 'peer-1' },
+    );
+    assert.equal(resCfg.status, 200);
+    assert.equal(resCfg.json().easytier.forwards.length, 3);
+    assert.equal(resCfg.json().easytier.rustdeskForwards.length, 1);
+    assert.equal(resCfg.json().easytier.rustdeskForwards[0].connectAddr, '127.0.0.1:22118');
+    assert.equal(resCfg.json().easytier.activeRustdeskCount, 1);
+
+    // 3. Static UI regression guards on dsh-plugin/client.js
+    const clientSrc = readFileSync(path.join(PLUGIN_DIR, 'client.js'), 'utf8');
+    assert.equal(clientSrc.includes('rd-modal-backdrop'), false, 'strategy modal must use defined rd-modal-mask');
+    assert.equal(clientSrc.includes('EasyTier 内网直连联动'), false, 'duplicate EasyTier card must not exist in downloads tab');
+    const dlStart = clientSrc.indexOf("tab === 'downloads'");
+    const deployStart = clientSrc.indexOf("tab === 'deploy'");
+    assert.ok(dlStart > 0 && deployStart > dlStart);
+    const dlSlice = clientSrc.slice(dlStart, deployStart);
+    assert.equal(dlSlice.includes('easytier'), false, 'downloads tab must not render EasyTier controls');
+
+    // 4. Passive /proc/net/tcp6 listener detection works for port 21118 (0x527E, state 0A)
+    const mockProc = path.join(tmpDir, 'mock_tcp6');
+    writeFileSync(
+      mockProc,
+      '  sl  local_address                         remote_address                        st\n'
+      + '   4: 00000000000000000000000000000000:527E 00000000000000000000000000000000:0000 0A 00000000:00000000\n',
+      'utf8',
+    );
+    assert.equal(isPortListeningLinux(21118, [mockProc]), true);
+    assert.equal(isPortListeningLinux(21119, [mockProc]), false);
   } finally {
     if (prevCfgEnv === undefined) delete process.env.DSH_RUSTDESK_CONFIG;
     else process.env.DSH_RUSTDESK_CONFIG = prevCfgEnv;

@@ -57,6 +57,10 @@ export const ALLOWED_CLIENT_OPTIONS = [
   'theme',
 ];
 
+export const SERVER_CONFIG_OPTIONS = [
+  'direct-server',
+];
+
 export const BOOLEAN_CLIENT_OPTIONS = new Set([
   'enable-bypass-tun',
   'enable-udp-punch',
@@ -68,6 +72,7 @@ export const BOOLEAN_CLIENT_OPTIONS = new Set([
   'disable-udp',
   'allow-insecure-tls-fallback',
   'enable-hwcodec',
+  'direct-server',
 ]);
 
 const DEFAULT_BOOL_TRUE = new Set([
@@ -324,39 +329,57 @@ export function optionToBool(key, rawValue) {
 export function readClientOptions(opts = {}) {
   const dir = resolveRustDeskConfigDir(opts);
   const localPath = path.join(dir, 'RustDesk_local.toml');
-  const raw = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
-  const parsed = parseTomlOptions(raw);
+  const globalPath = path.join(dir, 'RustDesk2.toml');
+  const rawLocal = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
+  const rawGlobal = existsSync(globalPath) ? readFileSync(globalPath, 'utf8') : '';
+  const parsedLocal = parseTomlOptions(rawLocal);
+  const parsedGlobal = parseTomlOptions(rawGlobal);
   const result = {};
   for (const key of ALLOWED_CLIENT_OPTIONS) {
     if (BOOLEAN_CLIENT_OPTIONS.has(key)) {
-      result[key] = optionToBool(key, parsed[key]);
+      result[key] = optionToBool(key, parsedLocal[key]);
     } else {
-      result[key] = parsed[key] || 'system';
+      result[key] = parsedLocal[key] || 'system';
     }
   }
-  return { configDir: dir, localTomlPath: localPath, options: result };
+  for (const key of SERVER_CONFIG_OPTIONS) {
+    result[key] = optionToBool(key, parsedGlobal[key]);
+  }
+  return { configDir: dir, localTomlPath: localPath, globalTomlPath: globalPath, options: result };
 }
 
 export function writeClientOptions(updates, opts = {}) {
   const dir = resolveRustDeskConfigDir(opts);
   const localPath = path.join(dir, 'RustDesk_local.toml');
+  const globalPath = path.join(dir, 'RustDesk2.toml');
   mkdirSync(dir, { recursive: true });
-  const existing = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
-  const normalized = {};
+  const normalizedLocal = {};
+  const normalizedGlobal = {};
   for (const [key, value] of Object.entries(updates || {})) {
-    if (!ALLOWED_CLIENT_OPTIONS.includes(key)) continue;
-    if (BOOLEAN_CLIENT_OPTIONS.has(key)) {
-      normalized[key] = value ? 'Y' : 'N';
-    } else if (key === 'theme') {
-      const allowed = new Set(['light', 'dark', 'system']);
-      normalized[key] = allowed.has(String(value)) ? String(value) : 'system';
+    if (ALLOWED_CLIENT_OPTIONS.includes(key)) {
+      if (BOOLEAN_CLIENT_OPTIONS.has(key)) {
+        normalizedLocal[key] = value ? 'Y' : 'N';
+      } else if (key === 'theme') {
+        const allowed = new Set(['light', 'dark', 'system']);
+        normalizedLocal[key] = allowed.has(String(value)) ? String(value) : 'system';
+      }
+    } else if (SERVER_CONFIG_OPTIONS.includes(key)) {
+      normalizedGlobal[key] = value ? 'Y' : 'N';
     }
   }
-  if (Object.keys(normalized).length > 0) {
-    const nextText = upsertTomlOptions(existing, normalized);
+  if (Object.keys(normalizedLocal).length > 0) {
+    const existingLocal = existsSync(localPath) ? readFileSync(localPath, 'utf8') : '';
+    const nextText = upsertTomlOptions(existingLocal, normalizedLocal);
     const tmp = `${localPath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync(tmp, nextText, { encoding: 'utf8', mode: 0o600 });
     renameSync(tmp, localPath);
+  }
+  if (Object.keys(normalizedGlobal).length > 0) {
+    const existingGlobal = existsSync(globalPath) ? readFileSync(globalPath, 'utf8') : '';
+    const nextText = upsertTomlOptions(existingGlobal, normalizedGlobal);
+    const tmp = `${globalPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, nextText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, globalPath);
   }
   return readClientOptions(opts);
 }

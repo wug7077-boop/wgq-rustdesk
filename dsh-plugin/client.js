@@ -444,6 +444,46 @@ window.__ModuleLoader__.load({
   margin-top: 2px;
   accent-color: var(--wb-brand);
 }
+.rd-et-bar {
+  background: var(--wb-card-bg);
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-lg);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rd-strategy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rd-strategy-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--wb-radius-md);
+  border: 1px solid var(--wb-border-1);
+  background: var(--wb-surface-2);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.rd-strategy-card-active {
+  border-color: var(--wb-brand);
+  background: var(--wb-surface-1);
+}
+.rd-strategy-card input[type="radio"] {
+  margin-top: 3px;
+  accent-color: var(--wb-brand);
+}
+.rd-strategy-title { font-size: 13px; font-weight: 600; color: var(--wb-text-1); }
+.rd-strategy-desc { font-size: 11.8px; color: var(--wb-text-2); margin-top: 2px; line-height: 1.45; }
+.rd-section-divider {
+  border-top: 1px solid var(--wb-border-1);
+  margin: 10px 0 6px;
+  padding-top: 10px;
+}
 .rd-intro-details {
   background: var(--wb-card-bg);
   border: 1px solid var(--wb-card-border);
@@ -637,8 +677,9 @@ window.__ModuleLoader__.load({
       const [execCmd, setExecCmd] = useState('uname -a');
       const [execOutput, setExecOutput] = useState('');
 
-      // EasyTier direct-connect linkage (default 127.0.0.1:22118, editable ip:port)
-      const [etDirectModal, setEtDirectModal] = useState(null); // { device, endpoint, mode }
+      // EasyTier linkage & per-device 3-way strategy modal
+      const [etDirectModal, setEtDirectModal] = useState(null); // { device, strategy, endpoint, detectedEndpoint, mode }
+      const [etManualOpen, setEtManualOpen] = useState(false);
       const [etSettingsOpen, setEtSettingsOpen] = useState(false);
       const [etDefaultEndpoint, setEtDefaultEndpoint] = useState('127.0.0.1:22118');
       const [etdeckUrlInput, setEtdeckUrlInput] = useState('http://127.0.0.1:18510');
@@ -774,8 +815,20 @@ window.__ModuleLoader__.load({
         etdeckUrl: 'http://127.0.0.1:18510',
         defaultEndpoint: '127.0.0.1:22118',
         forwards: [],
+        rustdeskForwards: [],
+        activeRustdeskCount: 0,
         deviceOverrides: {},
       };
+      const rustdeskForwards = useMemo(
+        () => (Array.isArray(easytier.rustdeskForwards)
+          ? easytier.rustdeskForwards
+          : (easytier.forwards || []).filter((f) => Boolean(f?.isRustDesk))),
+        [easytier],
+      );
+      const activeRustdeskForwards = useMemo(
+        () => rustdeskForwards.filter((f) => Boolean(f?.active)),
+        [rustdeskForwards],
+      );
       const authHub = overview?.authHub || { available: false, unlocked: false, sshHosts: [], accounts: [] };
       const selectedAuthAccount = useMemo(
         () => (authHub.accounts || []).find((a) => a.id === loginAccountId) || null,
@@ -833,8 +886,21 @@ window.__ModuleLoader__.load({
             method: 'PATCH',
             body: JSON.stringify({ clientOptions: { [key]: value } }),
           });
-          setOverview((prev) => (prev ? { ...prev, clientOptions: res.clientOptions } : prev));
-          showNotice('ok', `已保存客户端配置 ${key}`);
+          setOverview((prev) => (prev
+            ? {
+                ...prev,
+                clientOptions: res.clientOptions,
+                ...(res.runtime ? { runtime: res.runtime } : {}),
+              }
+            : prev));
+          if (key === 'direct-server' && res?.needsServiceRestart) {
+            showNotice(
+              'warn',
+              `已写入 direct-server = ${value ? 'Y' : 'N'} 至 RustDesk2.toml；请点击右上角「重启后台服务」使 21118 端口变更立即生效`,
+            );
+          } else {
+            showNotice('ok', `已保存客户端配置 ${key}`);
+          }
         } catch (err) {
           showNotice('err', `保存失败: ${err.message}`);
         } finally {
@@ -1009,31 +1075,51 @@ window.__ModuleLoader__.load({
       const openEasyTierModalForDevice = (device) => {
         const direct = device?.easytier_direct || {};
         const fallback = easytier.defaultEndpoint || '127.0.0.1:22118';
+        const strategy = direct.source === 'override'
+          ? 'override'
+          : (direct.source === 'disabled-by-device' ? 'off' : 'auto');
+        const detectedEndpoint = direct.source === 'etdeck-auto'
+          ? String(direct.endpoint || '')
+          : String(direct.matchedForward?.connectAddr || '');
         setEtDirectModal({
           device,
-          endpoint: direct.endpoint || fallback,
+          strategy,
+          endpoint: direct.endpoint || detectedEndpoint || fallback,
+          detectedEndpoint,
           mode: 'desktop',
         });
       };
 
-      const submitEasyTierDirectModal = async ({ save = true, connectNow = true } = {}) => {
-        if (!etDirectModal) return;
-        const ep = String(etDirectModal.endpoint || '').trim();
+      const submitEasyTierDirectModal = async () => {
+        if (!etDirectModal || !etDirectModal.device?.device_id) return;
         const dev = etDirectModal.device;
+        const label = dev.hostname || dev.device_id;
+        if (etDirectModal.strategy === 'auto') {
+          await saveEasyTierConfig(
+            { deviceId: dev.device_id, endpoint: '' },
+            `已将 ${label} 设为自动四级择优（内网 → P2P → EasyTier → 中继）`,
+          );
+          setEtDirectModal(null);
+          return;
+        }
+        if (etDirectModal.strategy === 'off') {
+          await saveEasyTierConfig(
+            { deviceId: dev.device_id, endpoint: '__off__' },
+            `已为 ${label} 禁用 EasyTier 回退（仅走 RustDesk 原生链路）`,
+          );
+          setEtDirectModal(null);
+          return;
+        }
+        const ep = String(etDirectModal.endpoint || '').trim();
         if (!ep) {
           showNotice('err', '请输入有效的直连地址（如 127.0.0.1:22118）');
           return;
         }
-        if (save && dev?.device_id) {
-          await saveEasyTierConfig(
-            { deviceId: dev.device_id, endpoint: ep, enabled: true },
-            `已为 ${dev.hostname || dev.device_id} 保存直连地址 ${ep}`,
-          );
-        }
+        await saveEasyTierConfig(
+          { deviceId: dev.device_id, endpoint: ep, enabled: true },
+          `已为 ${label} 固定直连地址 ${ep}`,
+        );
         setEtDirectModal(null);
-        if (connectNow) {
-          await handleConnect(dev || '', etDirectModal.mode || 'desktop', ep);
-        }
       };
 
       const handleUnbind = async (deviceId) => {
@@ -1249,7 +1335,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'rd-hero-sub' },
-                `UDP:${clientOptions['enable-udp-punch'] ? '开' : '关'} · IPv6:${clientOptions['enable-ipv6-punch'] ? '开' : '关'} · WebRTC:${clientOptions['enable-webrtc'] ? '开' : '关'}`,
+                `UDP:${clientOptions['enable-udp-punch'] ? '开' : '关'} · IPv6:${clientOptions['enable-ipv6-punch'] ? '开' : '关'} · WebRTC:${clientOptions['enable-webrtc'] ? '开' : '关'} · EasyTier:${easytier.enabled ? '开' : '关'}`,
               ),
             ),
           ),
@@ -1342,9 +1428,10 @@ window.__ModuleLoader__.load({
                       ),
                     )
                   : null,
+                // Compact single-row EasyTier status strip (manual IP:port & settings collapse cleanly)
                 h(
                   'div',
-                  { className: 'rd-card rd-stack' },
+                  { className: 'rd-et-bar' },
                   h(
                     'div',
                     { className: 'rd-between' },
@@ -1352,15 +1439,26 @@ window.__ModuleLoader__.load({
                       'div',
                       { className: 'rd-row' },
                       h('span', {
-                        className: `rd-dot ${easytier.enabled && easytier.available ? 'rd-dot-ok rd-dot-pulse' : (easytier.enabled ? 'rd-dot-warn' : 'rd-dot-subtle')}`,
+                        className: `rd-dot ${easytier.enabled && activeRustdeskForwards.length > 0 ? 'rd-dot-ok rd-dot-pulse' : (easytier.enabled && easytier.available ? 'rd-dot-warn' : 'rd-dot-subtle')}`,
                       }),
-                      h('strong', null, '四级自动择优与 EasyTier 直连（内网 → 真 P2P → EasyTier → 中继）'),
+                      h('strong', { style: { fontSize: 12.8 } }, '四级自动择优'),
                       h(
                         'span',
-                        { className: `rd-badge ${easytier.available ? 'rd-badge-ok' : 'rd-badge-subtle'}` },
-                        easytier.available
-                          ? `etdeck 在线 · ${(easytier.forwards || []).filter((f) => f.active).length} 条活跃隧道`
-                          : '未检测到本机 etdeck（可手动输入 IP:端口）',
+                        { className: 'rd-sub' },
+                        '内网 → 真 P2P → EasyTier 隧道 → 中继',
+                      ),
+                      h(
+                        'span',
+                        {
+                          className: `rd-badge ${!easytier.enabled ? 'rd-badge-subtle' : (activeRustdeskForwards.length > 0 ? 'rd-badge-ok' : 'rd-badge-subtle')}`,
+                        },
+                        !easytier.enabled
+                          ? 'EasyTier 回退已暂停'
+                          : (easytier.available
+                              ? (activeRustdeskForwards.length > 0
+                                  ? `EasyTier 备选 ${activeRustdeskForwards.length} 条`
+                                  : 'etdeck 在线 · 暂无 21118 转发')
+                              : '未检测到本机 etdeck'),
                       ),
                     ),
                     h(
@@ -1370,128 +1468,145 @@ window.__ModuleLoader__.load({
                         'button',
                         {
                           type: 'button',
-                          className: 'rd-btn rd-btn-xs',
+                          className: `rd-btn rd-btn-xs${(etManualOpen || !session.logged_in) ? ' rd-btn-primary' : ''}`,
                           disabled: busy,
-                          onClick: () => setEtSettingsOpen((v) => !v),
+                          onClick: () => setEtManualOpen((v) => !v),
                         },
-                        etSettingsOpen ? '收起高级' : 'etdeck 地址',
+                        (etManualOpen || !session.logged_in) ? '收起手动直连' : '手动 IP 直连',
                       ),
                       h(
                         'button',
                         {
                           type: 'button',
-                          className: `rd-btn rd-btn-xs${easytier.enabled ? '' : ' rd-btn-primary'}`,
+                          className: `rd-btn rd-btn-xs${etSettingsOpen ? ' rd-btn-primary' : ''}`,
                           disabled: busy,
-                          onClick: () => saveEasyTierConfig(
-                            { enabled: !easytier.enabled },
-                            easytier.enabled ? '已暂停设备列表 EasyTier 自动联动（切回原 RustDesk ID）' : '已开启设备列表 EasyTier 自动联动',
-                          ),
+                          onClick: () => setEtSettingsOpen((v) => !v),
                         },
-                        easytier.enabled ? '自动联动: 开' : '自动联动: 关',
+                        etSettingsOpen ? '收起设置' : '联动设置',
                       ),
                     ),
                   ),
-                  h(
-                    'div',
-                    { className: 'rd-row', style: { flexWrap: 'wrap', gap: '8px' } },
-                    h('input', {
-                      className: 'rd-input rd-mono',
-                      style: { flex: '1 1 220px', minWidth: 180 },
-                      placeholder: '输入 IP:端口（默认 127.0.0.1:22118，如 10.144.144.10:21118）',
-                      value: etDefaultEndpoint,
-                      onChange: (e) => setEtDefaultEndpoint(e.target.value),
-                      onKeyDown: (e) => {
-                        if (e.key === 'Enter' && !busy && etDefaultEndpoint.trim()) {
-                          handleConnect('', 'desktop', etDefaultEndpoint.trim());
-                        }
-                      },
-                    }),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'rd-btn rd-btn-primary',
-                        disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
-                        onClick: () => handleConnect('', 'desktop', etDefaultEndpoint.trim()),
-                      },
-                      '连接桌面',
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'rd-btn',
-                        disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
-                        onClick: () => handleConnect('', 'file', etDefaultEndpoint.trim()),
-                      },
-                      '文件',
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'rd-btn',
-                        disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
-                        onClick: () => handleConnect('', 'terminal', etDefaultEndpoint.trim()),
-                      },
-                      '终端',
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'rd-btn',
-                        disabled: busy || !etDefaultEndpoint.trim(),
-                        onClick: () => saveEasyTierConfig(
-                          { defaultEndpoint: etDefaultEndpoint.trim() },
-                          `已将默认直连地址保存为 ${etDefaultEndpoint.trim()}`,
-                        ),
-                      },
-                      '设为默认',
-                    ),
-                  ),
-                  (easytier.forwards || []).length > 0
+                  (etManualOpen || !session.logged_in)
                     ? h(
                         'div',
-                        { className: 'rd-actions' },
-                        h('span', { className: 'rd-sub' }, '本机 etdeck 转发：'),
-                        (easytier.forwards || []).map((f, idx) => h(
-                          'button',
-                          {
-                            key: `bar-fwd-${idx}-${f.bindAddr}`,
-                            type: 'button',
-                            className: `rd-btn rd-btn-xs${etDefaultEndpoint.trim() === f.connectAddr ? ' rd-btn-primary' : ''}`,
-                            onClick: () => setEtDefaultEndpoint(f.connectAddr),
-                            title: `点击填入 ${f.connectAddr}（目标 ${f.dstAddr}）`,
-                          },
-                          `${f.connectAddr} → ${f.dstAddr}${f.comment ? ` (${f.comment})` : ''}`,
-                        )),
-                      )
-                    : null,
-                  etSettingsOpen
-                    ? h(
-                        'div',
-                        { className: 'rd-field' },
-                        h('label', { className: 'rd-label' }, '本机 etdeck 控制面地址（用于自动探测转发规则）'),
-                        h('div', { className: 'rd-row' },
+                        { className: 'rd-stack', style: { gap: '8px' } },
+                        h(
+                          'div',
+                          { className: 'rd-row', style: { flexWrap: 'wrap', gap: '8px' } },
                           h('input', {
                             className: 'rd-input rd-mono',
-                            placeholder: 'http://127.0.0.1:18510',
-                            value: etdeckUrlInput,
-                            onChange: (e) => setEtdeckUrlInput(e.target.value),
+                            style: { flex: '1 1 220px', minWidth: 180 },
+                            placeholder: '输入 IP:端口（默认 127.0.0.1:22118，如 10.144.144.10:21118）',
+                            value: etDefaultEndpoint,
+                            onChange: (e) => setEtDefaultEndpoint(e.target.value),
+                            onKeyDown: (e) => {
+                              if (e.key === 'Enter' && !busy && etDefaultEndpoint.trim()) {
+                                handleConnect('', 'desktop', etDefaultEndpoint.trim());
+                              }
+                            },
                           }),
                           h(
                             'button',
                             {
                               type: 'button',
                               className: 'rd-btn rd-btn-xs rd-btn-primary',
-                              disabled: busy,
+                              disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
+                              onClick: () => handleConnect('', 'desktop', etDefaultEndpoint.trim()),
+                            },
+                            '直连桌面',
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rd-btn rd-btn-xs',
+                              disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
+                              onClick: () => handleConnect('', 'file', etDefaultEndpoint.trim()),
+                            },
+                            '文件',
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rd-btn rd-btn-xs',
+                              disabled: busy || !runtime.installed || !etDefaultEndpoint.trim(),
+                              onClick: () => handleConnect('', 'terminal', etDefaultEndpoint.trim()),
+                            },
+                            '终端',
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rd-btn rd-btn-xs',
+                              disabled: busy || !etDefaultEndpoint.trim(),
                               onClick: () => saveEasyTierConfig(
-                                { etdeckUrl: etdeckUrlInput.trim() },
-                                `已保存 etdeck 地址 ${etdeckUrlInput.trim()}`,
+                                { defaultEndpoint: etDefaultEndpoint.trim() },
+                                `已将默认手动直连地址保存为 ${etDefaultEndpoint.trim()}`,
                               ),
                             },
-                            '保存地址',
+                            '设为默认',
+                          ),
+                        ),
+                        rustdeskForwards.length > 0
+                          ? h(
+                              'div',
+                              { className: 'rd-actions' },
+                              h('span', { className: 'rd-sub' }, 'RustDesk 隧道快选：'),
+                              rustdeskForwards.map((f, idx) => h(
+                                'button',
+                                {
+                                  key: `bar-fwd-${idx}-${f.bindAddr}`,
+                                  type: 'button',
+                                  className: `rd-btn rd-btn-xs${etDefaultEndpoint.trim() === f.connectAddr ? ' rd-btn-primary' : ''}`,
+                                  onClick: () => setEtDefaultEndpoint(f.connectAddr),
+                                  title: `点击填入 ${f.connectAddr}（目标 ${f.dstAddr}）`,
+                                },
+                                `${f.connectAddr} → ${f.dstAddr}${f.comment ? ` (${f.comment})` : ''}`,
+                              )),
+                            )
+                          : null,
+                      )
+                    : null,
+                  etSettingsOpen
+                    ? h(
+                        'div',
+                        { className: 'rd-subcard rd-stack' },
+                        h(SwitchRow, {
+                          label: '自动回退 EasyTier 隧道（全局）',
+                          desc: '打洞失败时由客户端自动探测并加密验签本机 EasyTier 21118 转发，不经 hbbr 中继',
+                          checked: Boolean(easytier.enabled),
+                          disabled: busy,
+                          onToggle: (v) => saveEasyTierConfig(
+                            { enabled: v },
+                            v ? '已开启全局 EasyTier 自动回退' : '已暂停全局 EasyTier 自动回退',
+                          ),
+                        }),
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, '本机 etdeck 控制面地址（只读探测 21118 转发规则）'),
+                          h('div', { className: 'rd-row' },
+                            h('input', {
+                              className: 'rd-input rd-mono',
+                              placeholder: 'http://127.0.0.1:18510',
+                              value: etdeckUrlInput,
+                              onChange: (e) => setEtdeckUrlInput(e.target.value),
+                            }),
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rd-btn rd-btn-xs rd-btn-primary',
+                                disabled: busy,
+                                onClick: () => saveEasyTierConfig(
+                                  { etdeckUrl: etdeckUrlInput.trim() },
+                                  `已保存 etdeck 地址 ${etdeckUrlInput.trim()}`,
+                                ),
+                              },
+                              '保存地址',
+                            ),
                           ),
                         ),
                       )
@@ -1567,8 +1682,9 @@ window.__ModuleLoader__.load({
                         : filteredDevices.map((d) => {
                             const isSelf = String(d.device_id) === String(session.device_id);
                             const etDir = d.easytier_direct || {};
-                            const hasEtTunnel = Boolean(etDir.active && etDir.endpoint);
-                            const pinnedEtOverride = hasEtTunnel && etDir.source === 'override';
+                            const pinnedEtOverride = Boolean(etDir.active && etDir.source === 'override' && etDir.endpoint);
+                            const disabledEt = etDir.source === 'disabled-by-device';
+                            const autoEtReady = Boolean(etDir.active && etDir.source === 'etdeck-auto' && etDir.endpoint);
                             return h(
                               'div',
                               { key: d.device_id, className: 'rd-device-row' },
@@ -1586,25 +1702,47 @@ window.__ModuleLoader__.load({
                                   d.online
                                     ? h('span', { className: 'rd-badge rd-badge-ok' }, '在线')
                                     : h('span', { className: 'rd-badge rd-badge-subtle' }, '离线'),
-                                  !isSelf && hasEtTunnel
+                                  !isSelf && pinnedEtOverride
                                     ? h(
                                         'span',
                                         {
-                                          className: `rd-badge ${pinnedEtOverride ? 'rd-badge-warn' : 'rd-badge-info'} rd-mono`,
+                                          className: 'rd-badge rd-badge-warn rd-mono',
                                           style: { cursor: 'pointer' },
-                                          title: pinnedEtOverride
-                                            ? '已固定走此 EasyTier 地址，点击修改或切回自动四级择优'
-                                            : '默认优先内网/真 P2P，打洞失败自动加密回退此 EasyTier 隧道；点击可修改',
+                                          title: `已固定直连 ${etDir.endpoint}，点击切换连接策略`,
                                           onClick: () => openEasyTierModalForDevice(d),
                                         },
-                                        pinnedEtOverride ? `固定直连 ${etDir.endpoint}` : `EasyTier 备选 ${etDir.endpoint}`,
+                                        `固定直连 ${etDir.endpoint}`,
+                                      )
+                                    : null,
+                                  !isSelf && disabledEt
+                                    ? h(
+                                        'span',
+                                        {
+                                          className: 'rd-badge rd-badge-subtle',
+                                          style: { cursor: 'pointer' },
+                                          title: '该设备已禁用 EasyTier 回退，点击调整策略',
+                                          onClick: () => openEasyTierModalForDevice(d),
+                                        },
+                                        '已禁用 EasyTier',
+                                      )
+                                    : null,
+                                  !isSelf && autoEtReady
+                                    ? h(
+                                        'span',
+                                        {
+                                          className: 'rd-badge rd-badge-info',
+                                          style: { cursor: 'pointer' },
+                                          title: `自动择优（EasyTier 备选 ${etDir.endpoint}），点击调整策略或单次直连`,
+                                          onClick: () => openEasyTierModalForDevice(d),
+                                        },
+                                        'EasyTier 备选',
                                       )
                                     : null,
                                 ),
                                 h(
                                   'div',
                                   { className: 'rd-device-meta' },
-                                  `ID ${formatId(d.device_id)} · ${d.os || '-'} · ${cleanIp(d.last_ip) || '-'}${!isSelf && hasEtTunnel ? (pinnedEtOverride ? ` · 固定直连 ${etDir.endpoint}` : ` · 自动择优(备选 ${etDir.endpoint})`) : ''}`,
+                                  `ID ${formatId(d.device_id)} · ${d.os || '-'} · ${cleanIp(d.last_ip) || '-'}`,
                                 ),
                               ),
                               h(
@@ -1626,20 +1764,6 @@ window.__ModuleLoader__.load({
                                         },
                                         pinnedEtOverride ? '连接桌面 (固定直连)' : '连接桌面',
                                       ),
-                                      hasEtTunnel && !pinnedEtOverride
-                                        ? h(
-                                            'button',
-                                            {
-                                              key: 'et-now',
-                                              type: 'button',
-                                              className: 'rd-btn rd-btn-xs',
-                                              disabled: busy,
-                                              title: `跳过 P2P，直接通过 ${etDir.endpoint} 连接`,
-                                              onClick: () => handleConnect(d, 'desktop', etDir.endpoint),
-                                            },
-                                            'EasyTier 直连',
-                                          )
-                                        : null,
                                       h(
                                         'button',
                                         {
@@ -1665,13 +1789,13 @@ window.__ModuleLoader__.load({
                                       h(
                                         'button',
                                         {
-                                          key: 'et-direct',
+                                          key: 'et-strategy',
                                           type: 'button',
                                           className: 'rd-btn rd-btn-xs',
                                           disabled: busy,
                                           onClick: () => openEasyTierModalForDevice(d),
                                         },
-                                        hasEtTunnel ? '改直连地址' : '内网直连',
+                                        '连接策略',
                                       ),
                                       h(
                                         'button',
@@ -2088,6 +2212,39 @@ window.__ModuleLoader__.load({
                       disabled: busy,
                       onToggle: (v) => toggleClientOption('disable-udp', v),
                     }),
+                    h(
+                      'div',
+                      { className: 'rd-section-divider' },
+                      h(
+                        'div',
+                        { className: 'rd-between', style: { marginBottom: 4 } },
+                        h('strong', { style: { fontSize: 12.8 } }, 'EasyTier 隧道与直连监听'),
+                        runtime.directServerListening !== null && runtime.directServerListening !== undefined
+                          ? h(
+                              'span',
+                              { className: `rd-badge ${runtime.directServerListening ? 'rd-badge-ok' : 'rd-badge-subtle'}` },
+                              runtime.directServerListening ? '21118 监听中' : '21118 未监听',
+                            )
+                          : null,
+                      ),
+                      h(SwitchRow, {
+                        label: '开启本机直连监听（21118 端口 / direct-server）',
+                        desc: '写入 RustDesk2.toml；开启后本机可接收 EasyTier 加密隧道与局域网 IP 直连（修改后需重启后台服务生效）',
+                        checked: Boolean(clientOptions['direct-server']),
+                        disabled: busy,
+                        onToggle: (v) => toggleClientOption('direct-server', v),
+                      }),
+                      h(SwitchRow, {
+                        label: '自动回退 EasyTier 隧道（全局开关）',
+                        desc: '内网与真 P2P 均不通时，自动加密验签本机 EasyTier 21118 转发，不走 hbbr 中继',
+                        checked: Boolean(easytier.enabled),
+                        disabled: busy,
+                        onToggle: (v) => saveEasyTierConfig(
+                          { enabled: v },
+                          v ? '已开启全局 EasyTier 自动回退' : '已暂停全局 EasyTier 自动回退',
+                        ),
+                      }),
+                    ),
                   ),
                 ),
               )
@@ -2105,114 +2262,6 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { key: item.id, className: 'rd-dl-card' },
-                      h(
-                        'div',
-                        { className: 'rd-subcard rd-stack' },
-                        h(
-                          'div',
-                          { className: 'rd-between' },
-                          h(
-                            'div',
-                            { className: 'rd-row' },
-                            h('span', {
-                              className: `rd-dot ${easytier.enabled && easytier.available ? 'rd-dot-ok rd-dot-pulse' : (easytier.enabled ? 'rd-dot-warn' : 'rd-dot-subtle')}`,
-                            }),
-                            h('strong', null, 'EasyTier 内网直连联动'),
-                            h(
-                              'span',
-                              { className: `rd-badge ${easytier.available ? 'rd-badge-ok' : 'rd-badge-subtle'}` },
-                              easytier.available
-                                ? `本机 etdeck 在线 · ${(easytier.forwards || []).filter((f) => f.active).length} 条活跃转发`
-                                : '未检测到本机 etdeck',
-                            ),
-                            h(
-                              'span',
-                              { className: 'rd-badge rd-badge-info rd-mono' },
-                              `默认 ${easytier.defaultEndpoint || '127.0.0.1:22118'}`,
-                            ),
-                          ),
-                          h(
-                            'div',
-                            { className: 'rd-actions' },
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'rd-btn rd-btn-xs rd-btn-primary',
-                                disabled: busy,
-                                onClick: () => handleConnect('', 'desktop', etDefaultEndpoint || easytier.defaultEndpoint || '127.0.0.1:22118'),
-                              },
-                              `直连 ${etDefaultEndpoint || easytier.defaultEndpoint || '127.0.0.1:22118'}`,
-                            ),
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'rd-btn rd-btn-xs',
-                                disabled: busy,
-                                onClick: () => setEtSettingsOpen((v) => !v),
-                              },
-                              etSettingsOpen ? '收起设置' : '修改默认 IP:端口',
-                            ),
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: `rd-btn rd-btn-xs${easytier.enabled ? '' : ' rd-btn-primary'}`,
-                                disabled: busy,
-                                onClick: () => saveEasyTierConfig(
-                                  { enabled: !easytier.enabled },
-                                  easytier.enabled ? '已暂停 EasyTier 自动联动（切回原 RustDesk ID 连接）' : '已开启 EasyTier 自动联动',
-                                ),
-                              },
-                              easytier.enabled ? '暂停联动' : '开启联动',
-                            ),
-                          ),
-                        ),
-                        etSettingsOpen
-                          ? h(
-                              'div',
-                              { className: 'rd-grid-2' },
-                              h(
-                                'div',
-                                { className: 'rd-field' },
-                                h('label', { className: 'rd-label' }, '默认直连地址 (IP:端口)'),
-                                h('input', {
-                                  className: 'rd-input rd-mono',
-                                  placeholder: '127.0.0.1:22118',
-                                  value: etDefaultEndpoint,
-                                  onChange: (e) => setEtDefaultEndpoint(e.target.value),
-                                }),
-                              ),
-                              h(
-                                'div',
-                                { className: 'rd-field' },
-                                h('label', { className: 'rd-label' }, '本机 etdeck 控制面地址'),
-                                h('div', { className: 'rd-row' },
-                                  h('input', {
-                                    className: 'rd-input rd-mono',
-                                    placeholder: 'http://127.0.0.1:18510',
-                                    value: etdeckUrlInput,
-                                    onChange: (e) => setEtdeckUrlInput(e.target.value),
-                                  }),
-                                  h(
-                                    'button',
-                                    {
-                                      type: 'button',
-                                      className: 'rd-btn rd-btn-xs rd-btn-primary',
-                                      disabled: busy,
-                                      onClick: () => saveEasyTierConfig(
-                                        { defaultEndpoint: etDefaultEndpoint.trim(), etdeckUrl: etdeckUrlInput.trim() },
-                                        `已更新默认直连地址为 ${etDefaultEndpoint.trim()}`,
-                                      ),
-                                    },
-                                    '保存',
-                                  ),
-                                ),
-                              ),
-                            )
-                          : null,
-                      ),
                       h(
                         'div',
                         { className: 'rd-between' },
@@ -2747,8 +2796,8 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'rd-intro-item' },
-                h('strong', null, '全平台客户端与多链路直连'),
-                h('p', null, '提供 Android / Linux / Windows 三端下载，支持绕过 TUN、局域网直连、UDP/TCP/IPv6/WebRTC 打洞及中继无缝回退与连接模式展示。'),
+                h('strong', null, '全平台客户端与四级自动择优'),
+                h('p', null, '提供 Android / Linux / Windows 三端下载，连接自动按「内网直连 → 真 P2P（UDP/IPv6/WebRTC）→ EasyTier 加密隧道 → hbbr 中继」择优，支持每设备 3 选 1 策略控制。'),
               ),
             ),
           ),
@@ -2953,7 +3002,7 @@ window.__ModuleLoader__.load({
         etDirectModal
           ? h(
               'div',
-              { className: 'rd-modal-backdrop', onClick: () => setEtDirectModal(null) },
+              { className: 'rd-modal-mask', onClick: () => setEtDirectModal(null) },
               h(
                 'div',
                 { className: 'rd-modal', onClick: (e) => e.stopPropagation() },
@@ -2966,9 +3015,13 @@ window.__ModuleLoader__.load({
                     h(
                       'h3',
                       { className: 'rd-card-title' },
-                      `EasyTier 内网直连 · ${etDirectModal.device?.hostname || etDirectModal.device?.device_id || '自定义入口'}`,
+                      `连接策略 · ${etDirectModal.device?.hostname || etDirectModal.device?.device_id || ''}`,
                     ),
-                    h('p', { className: 'rd-sub' }, '默认 127.0.0.1:22118（可自由修改为任意 IP:端口，如 127.0.0.1:22119 或 10.144.144.10:21118）。'),
+                    h(
+                      'p',
+                      { className: 'rd-sub rd-mono' },
+                      `ID ${formatId(etDirectModal.device?.device_id)}${etDirectModal.detectedEndpoint ? ` · 已检测到 EasyTier 隧道 ${etDirectModal.detectedEndpoint}` : ''}`,
+                    ),
                   ),
                   h(
                     'button',
@@ -2979,80 +3032,148 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'rd-modal-body rd-stack' },
-                  (easytier.forwards || []).length > 0
-                    ? h(
+                  h(
+                    'div',
+                    { className: 'rd-strategy-list' },
+                    h(
+                      'label',
+                      {
+                        className: `rd-strategy-card${etDirectModal.strategy === 'auto' ? ' rd-strategy-card-active' : ''}`,
+                      },
+                      h('input', {
+                        type: 'radio',
+                        name: 'rd-et-strategy',
+                        checked: etDirectModal.strategy === 'auto',
+                        onChange: () => setEtDirectModal({ ...etDirectModal, strategy: 'auto' }),
+                      }),
+                      h(
                         'div',
-                        { className: 'rd-field' },
-                        h('label', { className: 'rd-label' }, '从本机 etdeck 检测到的端口转发快速选择'),
+                        null,
+                        h('div', { className: 'rd-strategy-title' }, '自动四级择优（推荐）'),
                         h(
                           'div',
-                          { className: 'rd-actions' },
-                          (easytier.forwards || []).map((f, idx) => h(
-                            'button',
-                            {
-                              key: `et-fwd-${idx}-${f.bindAddr}`,
-                              type: 'button',
-                              className: `rd-btn rd-btn-xs${etDirectModal.endpoint === f.connectAddr ? ' rd-btn-primary' : ''}`,
-                              onClick: () => setEtDirectModal({ ...etDirectModal, endpoint: f.connectAddr }),
-                            },
-                            `${f.connectAddr} → ${f.dstAddr}${f.comment ? ` (${f.comment})` : ''}`,
-                          )),
+                          { className: 'rd-strategy-desc' },
+                          etDirectModal.detectedEndpoint
+                            ? `优先内网直连与真 P2P，打洞受阻时自动加密验签并回退 ${etDirectModal.detectedEndpoint}，最后兜底 hbbr 中继。`
+                            : '优先内网直连与真 P2P，打洞受阻时自动加密回退本机 EasyTier 21118 转发，最后兜底 hbbr 中继。',
+                        ),
+                      ),
+                    ),
+                    h(
+                      'label',
+                      {
+                        className: `rd-strategy-card${etDirectModal.strategy === 'override' ? ' rd-strategy-card-active' : ''}`,
+                      },
+                      h('input', {
+                        type: 'radio',
+                        name: 'rd-et-strategy',
+                        checked: etDirectModal.strategy === 'override',
+                        onChange: () => setEtDirectModal({ ...etDirectModal, strategy: 'override' }),
+                      }),
+                      h(
+                        'div',
+                        null,
+                        h('div', { className: 'rd-strategy-title' }, '固定走指定直连地址'),
+                        h('div', { className: 'rd-strategy-desc' }, '跳过 P2P 打洞，每次连接直接通过下方 IP:端口 建立桌面会话（适合已知 UDP 必封网络或专线测试）。'),
+                      ),
+                    ),
+                    h(
+                      'label',
+                      {
+                        className: `rd-strategy-card${etDirectModal.strategy === 'off' ? ' rd-strategy-card-active' : ''}`,
+                      },
+                      h('input', {
+                        type: 'radio',
+                        name: 'rd-et-strategy',
+                        checked: etDirectModal.strategy === 'off',
+                        onChange: () => setEtDirectModal({ ...etDirectModal, strategy: 'off' }),
+                      }),
+                      h(
+                        'div',
+                        null,
+                        h('div', { className: 'rd-strategy-title' }, '禁用 EasyTier（仅原生链路）'),
+                        h('div', { className: 'rd-strategy-desc' }, '该设备不探测也不回退 EasyTier 隧道，仅使用内网直连 → 真 P2P → hbbr 中继。'),
+                      ),
+                    ),
+                  ),
+                  etDirectModal.strategy === 'override'
+                    ? h(
+                        'div',
+                        { className: 'rd-subcard rd-stack' },
+                        rustdeskForwards.length > 0
+                          ? h(
+                              'div',
+                              { className: 'rd-field' },
+                              h('label', { className: 'rd-label' }, '从本机 etdeck 检测到的 RustDesk (21118) 隧道快速选择'),
+                              h(
+                                'div',
+                                { className: 'rd-actions' },
+                                rustdeskForwards.map((f, idx) => h(
+                                  'button',
+                                  {
+                                    key: `et-fwd-${idx}-${f.bindAddr}`,
+                                    type: 'button',
+                                    className: `rd-btn rd-btn-xs${etDirectModal.endpoint === f.connectAddr ? ' rd-btn-primary' : ''}`,
+                                    onClick: () => setEtDirectModal({ ...etDirectModal, endpoint: f.connectAddr }),
+                                  },
+                                  `${f.connectAddr} → ${f.dstAddr}${f.comment ? ` (${f.comment})` : ''}`,
+                                )),
+                              ),
+                            )
+                          : null,
+                        h(
+                          'div',
+                          { className: 'rd-field' },
+                          h('label', { className: 'rd-label' }, '固定直连地址（IP:端口）'),
+                          h('input', {
+                            className: 'rd-input rd-mono',
+                            value: etDirectModal.endpoint,
+                            onChange: (e) => setEtDirectModal({ ...etDirectModal, endpoint: e.target.value }),
+                            placeholder: '127.0.0.1:22118',
+                          }),
                         ),
                       )
                     : null,
                   h(
                     'div',
-                    { className: 'rd-field' },
-                    h('label', { className: 'rd-label' }, '直连地址（IP:端口）'),
-                    h('input', {
-                      className: 'rd-input rd-mono',
-                      value: etDirectModal.endpoint,
-                      onChange: (e) => setEtDirectModal({ ...etDirectModal, endpoint: e.target.value }),
-                      placeholder: '127.0.0.1:22118',
-                    }),
-                  ),
-                  h(
-                    'div',
                     { className: 'rd-modal-foot' },
-                    etDirectModal.device?.device_id
+                    (etDirectModal.detectedEndpoint || (etDirectModal.strategy === 'override' && etDirectModal.endpoint.trim()))
                       ? h(
                           'button',
                           {
                             type: 'button',
                             className: 'rd-btn',
-                            disabled: busy,
+                            disabled: busy || !runtime.installed,
                             onClick: async () => {
-                              await saveEasyTierConfig(
-                                { deviceId: etDirectModal.device.device_id, endpoint: '__off__' },
-                                '已为该设备切回原 RustDesk ID 连接',
-                              );
+                              const ep = (etDirectModal.strategy === 'override'
+                                ? etDirectModal.endpoint
+                                : (etDirectModal.detectedEndpoint || etDirectModal.endpoint)).trim();
                               setEtDirectModal(null);
+                              if (ep) await handleConnect(etDirectModal.device || '', 'desktop', ep);
                             },
                           },
-                          '切回 RustDesk ID',
-                        )
-                      : null,
-                    etDirectModal.device?.device_id
-                      ? h(
-                          'button',
-                          {
-                            type: 'button',
-                            className: 'rd-btn',
-                            disabled: busy || !etDirectModal.endpoint.trim(),
-                            onClick: () => submitEasyTierDirectModal({ save: true, connectNow: false }),
-                          },
-                          '仅保存地址',
+                          '本次直接走 EasyTier',
                         )
                       : null,
                     h(
                       'button',
                       {
                         type: 'button',
-                        className: 'rd-btn rd-btn-primary',
-                        disabled: busy || !etDirectModal.endpoint.trim(),
-                        onClick: () => submitEasyTierDirectModal({ save: Boolean(etDirectModal.device?.device_id), connectNow: true }),
+                        className: 'rd-btn',
+                        disabled: busy,
+                        onClick: () => setEtDirectModal(null),
                       },
-                      busy ? '连接中...' : '保存并直连桌面',
+                      '取消',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rd-btn rd-btn-primary',
+                        disabled: busy || (etDirectModal.strategy === 'override' && !etDirectModal.endpoint.trim()),
+                        onClick: submitEasyTierDirectModal,
+                      },
+                      busy ? '保存中...' : '保存策略',
                     ),
                   ),
                 ),
