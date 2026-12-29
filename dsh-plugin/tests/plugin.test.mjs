@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -487,35 +487,57 @@ test('EasyTier direct-connect linkage: default 127.0.0.1:22118, editable ip:port
     assert.equal(normalizeDirectEndpoint('127.0.0.1:99999'), '');
     assert.equal(normalizeDirectEndpoint('127.0.0.1:22118; rm -rf /'), '');
 
-    // 2. probeEtdeckForwards converts 0.0.0.0 bind to 127.0.0.1 and flags active RustDesk forwards
+    // 2. probeEtdeckForwards converts 0.0.0.0 bind to 127.0.0.1, sends X-Etdeck-Token on loopback only, and flags active RustDesk forwards
+    const etHome = path.join(tmpDir, 'etdeck-home');
+    mkdirSync(etHome, { recursive: true });
+    writeFileSync(path.join(etHome, 'api.token'), 'et-secret-token-123\n', 'utf8');
+    let capturedLoopbackHeaders = null;
     const etSnap = await probeEtdeckForwards('http://127.0.0.1:18510', {
-      fetchJson: async () => ({
-        ok: true,
-        data: {
-          items: [
-            {
-              server: {
-                id: 'srv_1',
-                name: 'aliyun',
-                networkName: 'wgq-mesh',
-                localAutoRestoreForwards: true,
-                localPortForwards: [
-                  { proto: 'tcp', bindAddr: '0.0.0.0:22118', dstAddr: '10.144.144.11:21118', comment: 'rustdesk-admin-wuguoqiang-RedmiBook' },
-                ],
+      env: { ETDECK_HOME: etHome },
+      fetchJson: async (_url, _timeout, headers) => {
+        capturedLoopbackHeaders = headers;
+        return {
+          ok: true,
+          data: {
+            items: [
+              {
+                server: {
+                  id: 'srv_1',
+                  name: 'aliyun',
+                  networkName: 'wgq-mesh',
+                  localAutoRestoreForwards: true,
+                  localPortForwards: [
+                    { proto: 'tcp', bindAddr: '0.0.0.0:22118', dstAddr: '10.144.144.11:21118', comment: 'rustdesk-admin-wuguoqiang-RedmiBook' },
+                    { proto: 'tcp', bindAddr: '127.0.0.1:22119', dstAddr: '10.144.144.10:21118', comment: 'rustdesk-admin-wuguoqiang-B860M-GAMING' },
+                  ],
+                },
+                runner: { running: true },
               },
-              runner: { running: true },
-            },
-          ],
-        },
-      }),
+            ],
+          },
+        };
+      },
     });
+    assert.equal(capturedLoopbackHeaders['X-Etdeck-Token'], 'et-secret-token-123');
     assert.equal(etSnap.available, true);
-    assert.equal(etSnap.forwards.length, 1);
+    assert.equal(etSnap.forwards.length, 2);
     assert.equal(etSnap.forwards[0].connectAddr, '127.0.0.1:22118');
     assert.equal(etSnap.forwards[0].active, true);
     assert.equal(etSnap.forwards[0].isRustDesk, true);
+    assert.equal(JSON.stringify(etSnap).includes('et-secret-token-123'), false, 'token must never leak into snapshot');
 
-    // 3. Auto-match device by hostname, override, and __off__
+    // Never send local api.token to non-loopback remote URLs
+    let capturedRemoteHeaders = null;
+    await probeEtdeckForwards('https://etdeck.example.com:18510', {
+      env: { ETDECK_HOME: etHome },
+      fetchJson: async (_url, _timeout, headers) => {
+        capturedRemoteHeaders = headers;
+        return { ok: true, data: { items: [] } };
+      },
+    });
+    assert.equal(capturedRemoteHeaders['X-Etdeck-Token'], undefined);
+
+    // 3. Auto-match device by hostname (exact & truncated `rustdesk-<user>-<host>`), without cross-matching
     const autoMatch = resolveEasyTierDirectForDevice(
       { device_id: '111222333', hostname: 'wuguoqiang-RedmiBook' },
       cfg0.easytier,
@@ -524,6 +546,23 @@ test('EasyTier direct-connect linkage: default 127.0.0.1:22118, editable ip:port
     assert.equal(autoMatch.active, true);
     assert.equal(autoMatch.endpoint, '127.0.0.1:22118');
     assert.equal(autoMatch.source, 'etdeck-auto');
+
+    const truncatedMatch = resolveEasyTierDirectForDevice(
+      { device_id: '444555666', hostname: 'wuguoqiang-B860M-GAMING-WIFI6' },
+      cfg0.easytier,
+      etSnap,
+    );
+    assert.equal(truncatedMatch.active, true);
+    assert.equal(truncatedMatch.endpoint, '127.0.0.1:22119');
+    assert.equal(truncatedMatch.source, 'etdeck-auto');
+
+    const noCrossMatch = resolveEasyTierDirectForDevice(
+      { device_id: '777888999', hostname: 'wuguoqiang-OtherPC' },
+      cfg0.easytier,
+      etSnap,
+    );
+    assert.equal(noCrossMatch.active, false);
+    assert.equal(noCrossMatch.source, 'none');
 
     // 4. Router: PUT /easytier/config updates defaultEndpoint + per-device override, POST /devices/connect launches direct GUI
     const launchedDirect = [];

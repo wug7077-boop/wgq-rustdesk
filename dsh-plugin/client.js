@@ -954,8 +954,16 @@ window.__ModuleLoader__.load({
       const handleConnect = async (deviceOrId, mode, explicitDirectEndpoint = '') => {
         const isObj = deviceOrId && typeof deviceOrId === 'object';
         const deviceId = isObj ? String(deviceOrId.device_id || '') : String(deviceOrId || '');
-        const autoDirect = isObj && deviceOrId.easytier_direct?.active ? String(deviceOrId.easytier_direct.endpoint || '') : '';
-        const directEndpoint = String(explicitDirectEndpoint || autoDirect || '').trim();
+        // Only bypass RustDesk ID when the user explicitly pinned a per-device override
+        // or clicked the explicit EasyTier direct button; otherwise connect via RustDesk ID
+        // so RustDesk core executes 4-tier automatic priority:
+        // LAN -> true P2P (IPv6/IPv4/WebRTC) -> EasyTier tunnel (verified) -> hbbr relay.
+        const pinnedOverride = isObj
+          && deviceOrId.easytier_direct?.active
+          && deviceOrId.easytier_direct?.source === 'override'
+          ? String(deviceOrId.easytier_direct.endpoint || '')
+          : '';
+        const directEndpoint = String(explicitDirectEndpoint || pinnedOverride || '').trim();
         setBusy(true);
         try {
           await apiFetch('/devices/connect', {
@@ -970,7 +978,7 @@ window.__ModuleLoader__.load({
             'ok',
             directEndpoint
               ? `已通过 EasyTier 直连拉起本地客户端 (${directEndpoint} · ${mode})`
-              : `已拉起本地客户端连接 ${formatId(deviceId)} (${mode})`,
+              : `已按自动四级择优拉起连接 ${formatId(deviceId)} (${mode}：内网 → P2P → EasyTier → 中继)`,
           );
         } catch (err) {
           showNotice('err', err.message);
@@ -1346,12 +1354,12 @@ window.__ModuleLoader__.load({
                       h('span', {
                         className: `rd-dot ${easytier.enabled && easytier.available ? 'rd-dot-ok rd-dot-pulse' : (easytier.enabled ? 'rd-dot-warn' : 'rd-dot-subtle')}`,
                       }),
-                      h('strong', null, 'IP + 端口直连桌面（EasyTier / 局域网）'),
+                      h('strong', null, '四级自动择优与 EasyTier 直连（内网 → 真 P2P → EasyTier → 中继）'),
                       h(
                         'span',
                         { className: `rd-badge ${easytier.available ? 'rd-badge-ok' : 'rd-badge-subtle'}` },
                         easytier.available
-                          ? `etdeck 在线 · ${(easytier.forwards || []).filter((f) => f.active).length} 条活跃转发`
+                          ? `etdeck 在线 · ${(easytier.forwards || []).filter((f) => f.active).length} 条活跃隧道`
                           : '未检测到本机 etdeck（可手动输入 IP:端口）',
                       ),
                     ),
@@ -1559,7 +1567,8 @@ window.__ModuleLoader__.load({
                         : filteredDevices.map((d) => {
                             const isSelf = String(d.device_id) === String(session.device_id);
                             const etDir = d.easytier_direct || {};
-                            const useEtDirect = Boolean(etDir.active && etDir.endpoint);
+                            const hasEtTunnel = Boolean(etDir.active && etDir.endpoint);
+                            const pinnedEtOverride = hasEtTunnel && etDir.source === 'override';
                             return h(
                               'div',
                               { key: d.device_id, className: 'rd-device-row' },
@@ -1577,23 +1586,25 @@ window.__ModuleLoader__.load({
                                   d.online
                                     ? h('span', { className: 'rd-badge rd-badge-ok' }, '在线')
                                     : h('span', { className: 'rd-badge rd-badge-subtle' }, '离线'),
-                                  !isSelf && useEtDirect
+                                  !isSelf && hasEtTunnel
                                     ? h(
                                         'span',
                                         {
-                                          className: 'rd-badge rd-badge-ok rd-mono',
+                                          className: `rd-badge ${pinnedEtOverride ? 'rd-badge-warn' : 'rd-badge-info'} rd-mono`,
                                           style: { cursor: 'pointer' },
-                                          title: '点击修改 EasyTier 直连 IP:端口',
+                                          title: pinnedEtOverride
+                                            ? '已固定走此 EasyTier 地址，点击修改或切回自动四级择优'
+                                            : '默认优先内网/真 P2P，打洞失败自动加密回退此 EasyTier 隧道；点击可修改',
                                           onClick: () => openEasyTierModalForDevice(d),
                                         },
-                                        `EasyTier ${etDir.endpoint}`,
+                                        pinnedEtOverride ? `固定直连 ${etDir.endpoint}` : `EasyTier 备选 ${etDir.endpoint}`,
                                       )
                                     : null,
                                 ),
                                 h(
                                   'div',
                                   { className: 'rd-device-meta' },
-                                  `ID ${formatId(d.device_id)} · ${d.os || '-'} · ${cleanIp(d.last_ip) || '-'}${!isSelf && useEtDirect ? ` · 直连入口 ${etDir.endpoint}` : ''}`,
+                                  `ID ${formatId(d.device_id)} · ${d.os || '-'} · ${cleanIp(d.last_ip) || '-'}${!isSelf && hasEtTunnel ? (pinnedEtOverride ? ` · 固定直连 ${etDir.endpoint}` : ` · 自动择优(备选 ${etDir.endpoint})`) : ''}`,
                                 ),
                               ),
                               h(
@@ -1608,10 +1619,27 @@ window.__ModuleLoader__.load({
                                           type: 'button',
                                           className: 'rd-btn rd-btn-xs rd-btn-primary',
                                           disabled: busy,
+                                          title: pinnedEtOverride
+                                            ? `通过固定地址 ${etDir.endpoint} 连接`
+                                            : '按 内网 → 真 P2P → EasyTier 隧道 → hbbr 中继 自动择优连接',
                                           onClick: () => handleConnect(d, 'desktop'),
                                         },
-                                        useEtDirect ? '连接桌面 (EasyTier)' : '连接桌面',
+                                        pinnedEtOverride ? '连接桌面 (固定直连)' : '连接桌面',
                                       ),
+                                      hasEtTunnel && !pinnedEtOverride
+                                        ? h(
+                                            'button',
+                                            {
+                                              key: 'et-now',
+                                              type: 'button',
+                                              className: 'rd-btn rd-btn-xs',
+                                              disabled: busy,
+                                              title: `跳过 P2P，直接通过 ${etDir.endpoint} 连接`,
+                                              onClick: () => handleConnect(d, 'desktop', etDir.endpoint),
+                                            },
+                                            'EasyTier 直连',
+                                          )
+                                        : null,
                                       h(
                                         'button',
                                         {
@@ -1643,7 +1671,7 @@ window.__ModuleLoader__.load({
                                           disabled: busy,
                                           onClick: () => openEasyTierModalForDevice(d),
                                         },
-                                        useEtDirect ? '改直连地址' : '内网直连',
+                                        hasEtTunnel ? '改直连地址' : '内网直连',
                                       ),
                                       h(
                                         'button',

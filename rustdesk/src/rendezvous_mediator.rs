@@ -1457,7 +1457,7 @@ impl RendezvousMediator {
     }
 }
 
-fn get_direct_port() -> i32 {
+pub(crate) fn get_direct_port() -> i32 {
     let mut port = Config::get_option("direct-access-port")
         .parse::<i32>()
         .unwrap_or(0);
@@ -1465,6 +1465,36 @@ fn get_direct_port() -> i32 {
         port = RENDEZVOUS_PORT + 2;
     }
     port
+}
+
+const DIRECT_SECURE_PEEK_TIMEOUT_MS: u64 = 200;
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectProbeOutcome {
+    /// Authenticated fallback probe matching our peer ID: upgrade to full Ed25519 + X25519
+    /// handshake (`secure=true`) and tag `stream_type` as `"EasyTier"`.
+    SecureVerified { stream_type: &'static str },
+    /// Probe explicitly requested a different peer ID: reject cleanly without admitting.
+    PeerIdMismatch,
+}
+
+fn classify_direct_probe(
+    msg: &base::message_proto::Message,
+    my_id: &str,
+) -> Option<DirectProbeOutcome> {
+    if let Some(base::message_proto::message::Union::SignedId(si)) = &msg.union {
+        if let Ok(text) = std::str::from_utf8(&si.id) {
+            if let Some(target_id) = text.strip_prefix(crate::DIRECT_SECURE_PROBE_PREFIX) {
+                if !my_id.is_empty() && target_id == my_id {
+                    return Some(DirectProbeOutcome::SecureVerified {
+                        stream_type: "EasyTier",
+                    });
+                }
+                return Some(DirectProbeOutcome::PeerIdMismatch);
+            }
+        }
+    }
+    None
 }
 
 async fn direct_server(server: ServerPtr) {
@@ -1523,7 +1553,7 @@ async fn direct_server(server: ServerPtr) {
                         v6.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
                     }
                 };
-                let direct_meta = ConnectionMeta {
+                let mut direct_meta = ConnectionMeta {
                     direct: true,
                     stream_type: if is_lan_ip {
                         "LAN".to_owned()
@@ -1535,12 +1565,51 @@ async fn direct_server(server: ServerPtr) {
                     ..Default::default()
                 };
                 tokio::spawn(async move {
+                    // Legacy direct-IP clients wait for the server's `Hash` message and never
+                    // speak first. Peek 1 byte without consuming from the kernel buffer so legacy
+                    // direct-IP stays 100% compatible while Tier-3 EasyTier fallback clients can
+                    // request an authenticated, peer-ID-verified encrypted handshake.
+                    let mut peek_buf = [0u8; 1];
+                    let client_spoke_first = matches!(
+                        hbb_common::timeout(DIRECT_SECURE_PEEK_TIMEOUT_MS, stream.peek(&mut peek_buf))
+                            .await,
+                        Ok(Ok(n)) if n > 0
+                    );
+                    let mut framed = hbb_common::Stream::from(stream, local_addr);
+                    let mut secure = false;
+                    if client_spoke_first {
+                        if let Ok(Some(Ok(bytes))) = hbb_common::timeout(1000, framed.next()).await
+                        {
+                            if let Ok(msg) = base::message_proto::Message::parse_from_bytes(&bytes)
+                            {
+                                match classify_direct_probe(&msg, &Config::get_id()) {
+                                    Some(DirectProbeOutcome::SecureVerified { stream_type }) => {
+                                        secure = true;
+                                        direct_meta.stream_type = stream_type.to_owned();
+                                        log::info!(
+                                            "direct access from {} upgraded to secure {} handshake",
+                                            addr,
+                                            stream_type
+                                        );
+                                    }
+                                    Some(DirectProbeOutcome::PeerIdMismatch) => {
+                                        log::debug!(
+                                            "direct access from {} rejected: secure probe peer id mismatch",
+                                            addr
+                                        );
+                                        return;
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
                     allow_err!(
                         crate::server::create_tcp_connection(
                             server,
-                            hbb_common::Stream::from(stream, local_addr),
+                            framed,
                             addr,
-                            false,
+                            secure,
                             direct_meta, // Direct connections don't have server-side user context.
                         )
                         .await
@@ -2052,6 +2121,41 @@ mod tests {
         assert!(!super::requires_signaling_key_exchange("120.24.179.52:21116"));
         assert!(!super::requires_signaling_key_exchange("192.168.3.10:21116"));
         assert!(!super::requires_signaling_key_exchange("hbbs.example.com:21116"));
+    }
+
+    #[test]
+    fn direct_secure_probe_classification_verifies_peer_id() {
+        let make_probe = |payload: &str| {
+            let mut m = base::message_proto::Message::new();
+            m.set_signed_id(base::message_proto::SignedId {
+                id: payload.as_bytes().to_vec().into(),
+                ..Default::default()
+            });
+            m
+        };
+
+        let matched = make_probe(&format!("{}1537790020", crate::DIRECT_SECURE_PROBE_PREFIX));
+        assert_eq!(
+            super::classify_direct_probe(&matched, "1537790020"),
+            Some(super::DirectProbeOutcome::SecureVerified {
+                stream_type: "EasyTier",
+            })
+        );
+        assert_eq!(
+            super::classify_direct_probe(&matched, "1880407243"),
+            Some(super::DirectProbeOutcome::PeerIdMismatch)
+        );
+        assert_eq!(
+            super::classify_direct_probe(&matched, ""),
+            Some(super::DirectProbeOutcome::PeerIdMismatch)
+        );
+
+        let unrelated = make_probe("ordinary-signed-id");
+        assert_eq!(super::classify_direct_probe(&unrelated, "1537790020"), None);
+
+        let mut hash_msg = base::message_proto::Message::new();
+        hash_msg.set_hash(base::message_proto::Hash::default());
+        assert_eq!(super::classify_direct_probe(&hash_msg, "1537790020"), None);
     }
 
     #[test]

@@ -4292,6 +4292,7 @@ String get appName {
 
 String getConnectionModeLabel(bool direct, String streamType) {
   final st = streamType.trim();
+  if (st == 'EasyTier') return 'EasyTier 隧道';
   if (!direct) {
     if (st == 'WebRTC/IPv6') return '中继 (WebRTC IPv6)';
     if (st.startsWith('WebRTC')) return '中继 (WebRTC)';
@@ -4324,6 +4325,13 @@ String getConnectionModeLabel(bool direct, String streamType) {
 
 String getConnectionText(bool secure, bool direct, String streamType,
     {bool bypassTun = false}) {
+  final st = streamType.trim();
+  final modeLabel = getConnectionModeLabel(direct, streamType);
+  final tunSuffix = bypassTun ? ' · 已绕过TUN' : '';
+  if (st == 'EasyTier') {
+    final base = secure ? '加密隧道连接' : '隧道连接';
+    return '$base ($modeLabel$tunSuffix)';
+  }
   String connectionText;
   if (secure && direct) {
     connectionText = translate("Direct and encrypted connection");
@@ -4334,8 +4342,6 @@ String getConnectionText(bool secure, bool direct, String streamType,
   } else {
     connectionText = translate("Relayed and unencrypted connection");
   }
-  final modeLabel = getConnectionModeLabel(direct, streamType);
-  final tunSuffix = bypassTun ? ' · 已绕过TUN' : '';
   return '$connectionText ($modeLabel$tunSuffix)';
 }
 

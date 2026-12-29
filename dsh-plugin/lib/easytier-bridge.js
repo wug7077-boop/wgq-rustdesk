@@ -3,15 +3,36 @@
  * - Zero boot cost: NEVER called during plugin apply() / boot.
  * - Fails silently when `etdeck` is not installed or not running; never breaks RustDesk.
  */
+import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 import {
   DEFAULT_EASYTIER_ENDPOINT,
   DEFAULT_ETDECK_URL,
   normalizeDirectEndpoint,
 } from './config-store.js';
 
-function httpGetJson(rawUrl, timeoutMs = 1500) {
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+export function readLocalEtdeckToken({ env = process.env, homedir = os.homedir() } = {}) {
+  const envToken = String(env?.ETDECK_API_TOKEN || '').trim();
+  if (envToken) return envToken;
+  try {
+    const etHome = String(env?.ETDECK_HOME || '').trim() || path.join(homedir, '.etdeck');
+    const tokenPath = path.join(etHome, 'api.token');
+    if (!existsSync(tokenPath)) return '';
+    return readFileSync(tokenPath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function httpGetJson(rawUrl, timeoutMs = 1500, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -28,7 +49,7 @@ function httpGetJson(rawUrl, timeoutMs = 1500) {
         path: `${parsed.pathname}${parsed.search}`,
         method: 'GET',
         timeout: timeoutMs,
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...extraHeaders },
       },
       (res) => {
         const chunks = [];
@@ -64,16 +85,61 @@ function normalizeLabel(s) {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
+function tokenizeLabel(s) {
+  return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function commentMatchesHostname(comment, hostname) {
+  const normHost = normalizeLabel(hostname);
+  const normComment = normalizeLabel(comment);
+  if (!normHost || normHost.length < 3 || !normComment) return false;
+  if (normComment.includes(normHost)) return true;
+
+  const stripped = normComment.replace(/^rustdesk/, '');
+  if (stripped.length >= 3 && normHost.includes(stripped)) return true;
+
+  // Handle `rustdesk-<account>-<possibly-truncated-hostname>` comments such as
+  // `rustdesk-admin-wuguoqiang-B860M-GAMING` matching `wuguoqiang-B860M-GAMING-WIFI6`.
+  const hostTokens = tokenizeLabel(hostname);
+  const commentTokens = tokenizeLabel(comment);
+  if (hostTokens.length === 0 || commentTokens.length === 0) return false;
+  let body = commentTokens[0] === 'rustdesk' ? commentTokens.slice(1) : commentTokens.slice();
+  if (body.length > 1 && body[0] !== hostTokens[0]) {
+    const startIdx = body.indexOf(hostTokens[0]);
+    if (startIdx > 0 && startIdx <= 2) {
+      body = body.slice(startIdx);
+    }
+  }
+  const bodyNorm = body.join('');
+  if (bodyNorm.length >= 6 && (normHost.startsWith(bodyNorm) || bodyNorm.startsWith(normHost))) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Probe local `etdeck serve` for configured/active port-forward rules.
  */
-export async function probeEtdeckForwards(etdeckUrl = DEFAULT_ETDECK_URL, { fetchJson = httpGetJson, timeoutMs = 1500 } = {}) {
+export async function probeEtdeckForwards(
+  etdeckUrl = DEFAULT_ETDECK_URL,
+  { fetchJson = httpGetJson, timeoutMs = 1500, env = process.env, homedir = os.homedir(), apiToken } = {},
+) {
   const base = String(etdeckUrl || DEFAULT_ETDECK_URL).trim().replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(base)) {
     return { available: false, etdeckUrl: base, forwards: [], error: 'etdeckUrl 无效' };
   }
   try {
-    const payload = await fetchJson(`${base}/api/v1/servers`, timeoutMs);
+    const parsedBase = new URL(base);
+    const headers = {};
+    if (isLoopbackHost(parsedBase.hostname)) {
+      const token = apiToken !== undefined
+        ? String(apiToken || '').trim()
+        : readLocalEtdeckToken({ env, homedir });
+      if (token) {
+        headers['X-Etdeck-Token'] = token;
+      }
+    }
+    const payload = await fetchJson(`${base}/api/v1/servers`, timeoutMs, headers);
     const items = Array.isArray(payload?.data?.items) ? payload.data.items : [];
     const forwards = [];
     for (const item of items) {
@@ -174,13 +240,10 @@ export function resolveEasyTierDirectForDevice(device, etConfig, etSnapshot) {
   const activeRd = allForwards.filter((f) => f.active && f.isRustDesk);
   const normHost = normalizeLabel(hostname);
 
-  // Match by hostname token inside comment (e.g. "rustdesk-admin-wuguoqiang-RedmiBook" <-> "wuguoqiang-RedmiBook")
+  // Match by hostname token inside comment (including `rustdesk-<account>-<truncated-host>`).
   let matched = null;
   if (normHost && normHost.length >= 3) {
-    matched = activeRd.find((f) => {
-      const c = normalizeLabel(f.comment);
-      return c && (c.includes(normHost) || normHost.includes(c.replace(/^rustdesk/, '')));
-    }) || null;
+    matched = activeRd.find((f) => commentMatchesHostname(f.comment, hostname)) || null;
   }
 
   // If exactly 1 active RustDesk forward exists and hostname didn't disambiguate, check if unambiguous

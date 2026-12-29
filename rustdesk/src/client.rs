@@ -617,20 +617,17 @@ impl Client {
             contained,
         )
         .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
-            )
-            .await;
-        }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        // Always prefer true direct P2P (direct == true) over any non-P2P fallback
+        // (EasyTier tunnel or hbbr relay) returned by the sibling leg, even when WebRTC is
+        // unavailable or disabled, so UDP/IPv6 P2P is never preempted by a faster fallback.
+        let _ = has_webrtc_offerer;
+        race_transports_prefer_webrtc(
+            preferred_fut,
+            vec![fallback_fut],
+            Self::relay_fallback_delay_ms(),
+            |result| result.0 .1,
+        )
+        .await
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -1059,7 +1056,21 @@ impl Client {
                             rr.relay_server
                         );
                         start = Instant::now();
-                        let mut connect_futures = Vec::new();
+                        // Tuple: (stream, kcp, stream_type, is_direct_p2p, pre_secured_pk).
+                        // `pre_secured_pk` is `Some(pk)` when Tier-3 EasyTier fallback already
+                        // performed `secure_connection` to cryptographically verify `peer_id`.
+                        let mut connect_futures: Vec<
+                            BoxFuture<
+                                '_,
+                                ResultType<(
+                                    Stream,
+                                    Option<KcpStream>,
+                                    &'static str,
+                                    bool,
+                                    Option<Option<Vec<u8>>>,
+                                )>,
+                            >,
+                        > = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
@@ -1073,7 +1084,7 @@ impl Client {
                                             ipv6_bypass_tun,
                                         )
                                         .await?;
-                                        Ok((conn, kcp, typ, true))
+                                        Ok((conn, kcp, typ, true, None))
                                     }
                                     .boxed(),
                                 );
@@ -1132,22 +1143,43 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
+                        let allow_easytier_fallback = !interface.is_force_relay();
+                        let et_peer = peer.clone();
+                        let et_signed_id_pk = signed_id_pk.clone();
+                        let et_key = key.clone();
+                        let relay_uuid = rr.uuid;
+                        let relay_srv = rr.relay_server;
+                        let relay_peer = peer.clone();
+                        let relay_key = key.clone();
+                        let relay_ipv4 = my_addr.is_ipv4();
+                        // Tier 3 (EasyTier verified tunnel) -> Tier 4 (hbbr Relay) fallback leg.
+                        // Reported as `direct = false` so Tier 1 (LAN) and Tier 2 (UDP/IPv6,
+                        // UDP/IPv4, WebRTC P2P, TCP) always win within the preference window.
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
+                                if allow_easytier_fallback {
+                                    if let Some((et_conn, et_pk)) =
+                                        Self::try_easytier_fallback(&et_peer, &et_signed_id_pk, &et_key)
+                                            .await
+                                    {
+                                        return Ok((et_conn, None, "EasyTier", false, Some(et_pk)));
+                                    }
+                                }
+                                let conn = Self::create_relay(
+                                    &relay_peer,
+                                    relay_uuid,
+                                    relay_srv,
+                                    &relay_key,
+                                    conn_type,
+                                    relay_ipv4,
+                                )
+                                .await?;
                                 Ok((
                                     conn,
                                     None,
                                     if use_ws() { "WebSocket" } else { "Relay" },
                                     false,
+                                    None,
                                 ))
                             }
                             .boxed(),
@@ -1168,7 +1200,7 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
-                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed, None))
                             }
                             .boxed();
                             if interface.is_policy_relay() {
@@ -1180,9 +1212,9 @@ impl Client {
                                 connect_futures.push(webrtc_fut);
                                 select_ok(connect_futures).await.map(|r| r.0)
                             } else {
-                                // The peer answered WebRTC: prefer P2P. The relay result is held
-                                // for the preference window so WebRTC can win even though a relay
-                                // TCP connect completes much faster than ICE + DTLS setup.
+                                // The peer answered WebRTC: prefer P2P. The relay/EasyTier result
+                                // is held for the preference window so WebRTC/IPv6 can win even
+                                // though a local TCP connect completes faster than ICE + DTLS.
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
@@ -1191,6 +1223,16 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if connect_futures.len() > 1 && !interface.is_policy_relay() {
+                            // Prefer UDP/IPv6 (first future) over the Tier-3/Tier-4 fallback leg.
+                            let first_direct = connect_futures.remove(0);
+                            race_transports_prefer_webrtc(
+                                first_direct,
+                                connect_futures,
+                                Self::relay_fallback_delay_ms(),
+                                |result| result.3,
+                            )
+                            .await
                         } else {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
@@ -1200,63 +1242,67 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, kcp, mut typ, mut direct, pre_secured_pk) = race_result?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let pk = match Self::secure_connection(
-                            &peer,
-                            signed_id_pk.clone(),
-                            &key,
-                            &mut conn,
-                        )
-                        .await
-                        {
-                            Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
-                                // WebRTC won the race but identity/DTLS binding failed. Fall back
-                                // to a freshly-coordinated relay (request_relay negotiates a new
-                                // uuid, immune to the raced create_relay having consumed the
-                                // original pairing) so a bad WebRTC handshake does not kill the
-                                // whole session when relay is available.
-                                log::warn!(
-                                    "WebRTC secure handshake failed ({}), falling back to relay",
-                                    e
-                                );
-                                drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
-                                    &peer,
-                                    relay_server_rr,
-                                    &rendezvous_server,
-                                    !signed_id_pk.is_empty(),
-                                    &key,
-                                    &token,
-                                    conn_type,
-                                    &interface.get_switch_code(),
-                                )
-                                .await
-                                .map_err(|relay_e| {
-                                    anyhow!(
-                                        "WebRTC secure failed ({}); relay fallback also failed: {}",
-                                        e,
-                                        relay_e
+                        let pk = if let Some(pk) = pre_secured_pk {
+                            pk
+                        } else {
+                            match Self::secure_connection(
+                                &peer,
+                                signed_id_pk.clone(),
+                                &key,
+                                &mut conn,
+                            )
+                            .await
+                            {
+                                Ok(pk) => pk,
+                                Err(e) if typ == "WebRTC" => {
+                                    // WebRTC won the race but identity/DTLS binding failed. Fall back
+                                    // to a freshly-coordinated relay (request_relay negotiates a new
+                                    // uuid, immune to the raced create_relay having consumed the
+                                    // original pairing) so a bad WebRTC handshake does not kill the
+                                    // whole session when relay is available.
+                                    log::warn!(
+                                        "WebRTC secure handshake failed ({}), falling back to relay",
+                                        e
+                                    );
+                                    drop(webrtc_guard.take());
+                                    let mut relay_conn = Self::request_relay(
+                                        &peer,
+                                        relay_server_rr,
+                                        &rendezvous_server,
+                                        !signed_id_pk.is_empty(),
+                                        &key,
+                                        &token,
+                                        conn_type,
+                                        &interface.get_switch_code(),
                                     )
-                                })?;
-                                let pk = Self::secure_connection(
-                                    &peer,
-                                    signed_id_pk,
-                                    &key,
-                                    &mut relay_conn,
-                                )
-                                .await?;
-                                conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
-                                // The transport is now a relay: the WebRTC win it replaced must
-                                // not carry its direct flag into the return, or the relay is
-                                // reported P2P and the outer race treats it as one.
-                                direct = false;
-                                pk
+                                    .await
+                                    .map_err(|relay_e| {
+                                        anyhow!(
+                                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                                            e,
+                                            relay_e
+                                        )
+                                    })?;
+                                    let pk = Self::secure_connection(
+                                        &peer,
+                                        signed_id_pk,
+                                        &key,
+                                        &mut relay_conn,
+                                    )
+                                    .await?;
+                                    conn = relay_conn;
+                                    typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                    // The transport is now a relay: the WebRTC win it replaced must
+                                    // not carry its direct flag into the return, or the relay is
+                                    // reported P2P and the outer race treats it as one.
+                                    direct = false;
+                                    pk
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         };
                         // `direct` came from the winning future, which resolved it while the pc was
                         // definitely alive — the race needed it to pick a winner at all.
@@ -1577,6 +1623,22 @@ impl Client {
         // webrtc_guard stays armed across the relay override and secure_connection below; it is
         // disarmed only at the successful return when WebRTC is the kept transport.
 
+        // Tier 3 fallback: after all Tier 1 (LAN) and Tier 2 (P2P) transports failed, try
+        // locally configured EasyTier RustDesk forwards (cryptographically verified against
+        // `peer_id` + `signed_id_pk`) before falling back to Tier 4 (`hbbr` relay).
+        if !interface.is_force_relay() && conn.is_err() {
+            if let Some((et_conn, et_pk)) =
+                Self::try_easytier_fallback(peer_id, &signed_id_pk, key).await
+            {
+                log::info!(
+                    "{:?} used to establish EasyTier connection after {} punch fallback",
+                    start.elapsed(),
+                    punch_type
+                );
+                return Ok((et_conn, false, et_pk, None, "EasyTier"));
+            }
+        }
+
         // Keep a WebRTC win instead of replacing it with the RustDesk relay: under relay-by-
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
@@ -1681,6 +1743,107 @@ impl Client {
         }
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ))
+    }
+
+    /// Try locally discovered EasyTier RustDesk tunnels (`:21118` forwards) as Tier-3 fallback
+    /// between Tier-2 P2P and Tier-4 `hbbr` relay.
+    ///
+    /// Security invariant (fail-closed): requires a non-empty `signed_id_pk` from `hbbs`, sends a
+    /// `WGQ_DIRECT_SECURE:<peer_id>` upgrade probe, and accepts the stream ONLY after
+    /// `Self::secure_connection` verifies the peer's Ed25519 identity matches `peer_id` and
+    /// negotiates end-to-end encryption (`conn.is_secured() == true`).
+    async fn try_easytier_fallback(
+        peer_id: &str,
+        signed_id_pk: &[u8],
+        key: &str,
+    ) -> Option<(Stream, Option<Vec<u8>>)> {
+        let endpoints = resolve_easytier_fallback_endpoints(peer_id);
+        Self::try_easytier_fallback_endpoints(peer_id, signed_id_pk, key, &endpoints).await
+    }
+
+    async fn try_easytier_fallback_endpoints(
+        peer_id: &str,
+        signed_id_pk: &[u8],
+        key: &str,
+        endpoints: &[SocketAddr],
+    ) -> Option<(Stream, Option<Vec<u8>>)> {
+        if endpoints.is_empty() {
+            return None;
+        }
+        if signed_id_pk.is_empty() {
+            log::debug!(
+                "skip EasyTier fallback for {}: missing signed_id_pk from rendezvous",
+                peer_id
+            );
+            return None;
+        }
+        for addr in endpoints {
+            let mut conn = match connect_tcp_local(*addr, None, EASYTIER_FALLBACK_CONNECT_TIMEOUT_MS)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    log::debug!("EasyTier fallback {} connect failed: {}", addr, e);
+                    continue;
+                }
+            };
+            let mut probe = Message::new();
+            probe.set_signed_id(SignedId {
+                id: format!("{}{}", crate::DIRECT_SECURE_PROBE_PREFIX, peer_id)
+                    .into_bytes()
+                    .into(),
+                ..Default::default()
+            });
+            match timeout(EASYTIER_FALLBACK_CONNECT_TIMEOUT_MS, conn.send(&probe)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::debug!("EasyTier fallback {} probe send failed: {}", addr, e);
+                    continue;
+                }
+                Err(_) => {
+                    log::debug!("EasyTier fallback {} probe send timed out", addr);
+                    continue;
+                }
+            }
+            match timeout(
+                EASYTIER_FALLBACK_CONNECT_TIMEOUT_MS * 2,
+                Self::secure_connection(peer_id, signed_id_pk.to_vec(), key, &mut conn),
+            )
+            .await
+            {
+                Ok(Ok(pk)) if conn.is_secured() => {
+                    log::info!(
+                        "EasyTier verified fallback connected to {} via {}",
+                        peer_id,
+                        addr
+                    );
+                    return Some((conn, pk));
+                }
+                Ok(Ok(_)) => {
+                    log::debug!(
+                        "EasyTier fallback {} rejected: peer did not establish verified encryption for {}",
+                        addr,
+                        peer_id
+                    );
+                }
+                Ok(Err(e)) => {
+                    log::debug!(
+                        "EasyTier fallback {} handshake rejected for {}: {}",
+                        addr,
+                        peer_id,
+                        e
+                    );
+                }
+                Err(_) => {
+                    log::debug!(
+                        "EasyTier fallback {} handshake timed out for {}",
+                        addr,
+                        peer_id
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// Establish secure connection with the server.
@@ -5556,6 +5719,181 @@ async fn udp_nat_connect(
     Ok((stream, Some(kcp), typ))
 }
 
+const EASYTIER_FALLBACK_CONNECT_TIMEOUT_MS: u64 = 1500;
+
+fn normalize_easytier_addr(raw: &str) -> Option<SocketAddr> {
+    let mut addr: SocketAddr = raw.trim().parse().ok()?;
+    if addr.port() == 0 {
+        return None;
+    }
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            addr = SocketAddr::from(([127, 0, 0, 1], v4.port()));
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            addr = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()));
+        }
+        _ => {}
+    }
+    Some(addr)
+}
+
+fn parse_toml_string_val(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_owned();
+        }
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return rest[..end].to_owned();
+        }
+    }
+    s.split('#').next().unwrap_or("").trim().to_owned()
+}
+
+fn is_rustdesk_direct_dst(dst_addr: &str) -> bool {
+    let trimmed = dst_addr.trim();
+    let Some((_, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    port == (RELAY_PORT + 1) as u16 || port == crate::rendezvous_mediator::get_direct_port() as u16
+}
+
+fn parse_etdeck_rustdesk_forwards(toml_text: &str) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    let mut in_port_forward = false;
+    let mut proto = String::new();
+    let mut bind_addr = String::new();
+    let mut dst_addr = String::new();
+
+    let flush = |out: &mut Vec<SocketAddr>, proto: &str, bind_addr: &str, dst_addr: &str| {
+        let is_tcp = proto.is_empty() || proto.eq_ignore_ascii_case("tcp");
+        if is_tcp && is_rustdesk_direct_dst(dst_addr) {
+            if let Some(addr) = normalize_easytier_addr(bind_addr) {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    };
+
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if in_port_forward {
+                flush(&mut out, &proto, &bind_addr, &dst_addr);
+                proto.clear();
+                bind_addr.clear();
+                dst_addr.clear();
+            }
+            in_port_forward = trimmed == "[[port_forward]]";
+            continue;
+        }
+        if !in_port_forward {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            match k.trim() {
+                "proto" => proto = parse_toml_string_val(v),
+                "bind_addr" => bind_addr = parse_toml_string_val(v),
+                "dst_addr" => dst_addr = parse_toml_string_val(v),
+                _ => {}
+            }
+        }
+    }
+    if in_port_forward {
+        flush(&mut out, &proto, &bind_addr, &dst_addr);
+    }
+    out
+}
+
+fn resolve_easytier_fallback_endpoints_from(
+    peer_id: &str,
+    plugin_cfg_path: Option<&std::path::Path>,
+    etdeck_run_dir: Option<&std::path::Path>,
+) -> Vec<SocketAddr> {
+    let mut endpoints = Vec::new();
+    if let Some(cfg_path) = plugin_cfg_path {
+        if let Ok(raw) = std::fs::read_to_string(cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(et) = v.get("easytier") {
+                    if et.get("enabled").and_then(|b| b.as_bool()) == Some(false) {
+                        return Vec::new();
+                    }
+                    if let Some(override_raw) = et
+                        .get("deviceOverrides")
+                        .and_then(|m| m.get(peer_id))
+                        .and_then(|s| s.as_str())
+                    {
+                        let trimmed = override_raw.trim();
+                        if trimmed == "__off__" {
+                            return Vec::new();
+                        }
+                        if let Some(addr) = normalize_easytier_addr(trimmed) {
+                            endpoints.push(addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(run_dir) = etdeck_run_dir {
+        if let Ok(entries) = std::fs::read_dir(run_dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("client-") && n.ends_with(".toml"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            files.sort();
+            for file in files {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    for addr in parse_etdeck_rustdesk_forwards(&text) {
+                        if !endpoints.contains(&addr) {
+                            endpoints.push(addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    endpoints
+}
+
+fn resolve_easytier_fallback_endpoints(peer_id: &str) -> Vec<SocketAddr> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let plugin_cfg = std::env::var_os("DSH_RUSTDESK_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("DSH_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("rustdesk-plugin.json"))
+        })
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| h.join(".dsh").join("rustdesk-plugin.json"))
+        });
+    let etdeck_run = std::env::var_os("ETDECK_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|d| std::path::PathBuf::from(d).join("run"))
+        .or_else(|| home.as_ref().map(|h| h.join(".etdeck").join("run")));
+    resolve_easytier_fallback_endpoints_from(peer_id, plugin_cfg.as_deref(), etdeck_run.as_deref())
+}
+
 #[cfg(test)]
 mod webrtc_race_tests {
     use super::race_transports_prefer_webrtc;
@@ -5928,5 +6266,264 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+}
+
+#[cfg(test)]
+mod easytier_fallback_tests {
+    use super::*;
+    use hbb_common::{
+        sodiumoxide::crypto::box_,
+        tcp::{Encrypt, FramedStream, KxTranscript, KX_VERSION_LATEST},
+    };
+
+    const TARGET_PEER: &str = "1537790020";
+
+    #[test]
+    fn resolves_override_first_and_etdeck_rustdesk_forwards_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "wgq-rd-et-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let run_dir = dir.join("etdeck-run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let cfg_path = dir.join("rustdesk-plugin.json");
+
+        std::fs::write(
+            run_dir.join("client-a.toml"),
+            r#"
+instance_name = "wgq-srv"
+
+[[port_forward]]
+proto = "tcp"
+bind_addr = "0.0.0.0:22118"
+dst_addr = "10.144.144.11:21118"
+comment = "rustdesk-admin-RedmiBook"
+
+[[port_forward]]
+proto = "tcp"
+bind_addr = "127.0.0.1:22011"
+dst_addr = "10.144.144.11:22"
+comment = "ssh"
+
+[[port_forward]]
+proto = "udp"
+bind_addr = "127.0.0.1:22119"
+dst_addr = "10.144.144.12:21118"
+"#,
+        )
+        .unwrap();
+
+        // 1. No plugin config -> picks only TCP :21118 forward and normalizes 0.0.0.0 -> 127.0.0.1.
+        let eps = resolve_easytier_fallback_endpoints_from(
+            TARGET_PEER,
+            Some(&cfg_path),
+            Some(&run_dir),
+        );
+        assert_eq!(eps, vec!["127.0.0.1:22118".parse::<SocketAddr>().unwrap()]);
+
+        // 2. Per-device override comes first, followed by deduplicated etdeck forwards.
+        std::fs::write(
+            &cfg_path,
+            r#"{
+  "easytier": {
+    "enabled": true,
+    "deviceOverrides": {
+      "1537790020": "127.0.0.1:22120",
+      "999999999": "__off__"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let eps = resolve_easytier_fallback_endpoints_from(
+            TARGET_PEER,
+            Some(&cfg_path),
+            Some(&run_dir),
+        );
+        assert_eq!(
+            eps,
+            vec![
+                "127.0.0.1:22120".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:22118".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // 3. Per-device `__off__` disables EasyTier fallback for that peer.
+        let eps_off = resolve_easytier_fallback_endpoints_from(
+            "999999999",
+            Some(&cfg_path),
+            Some(&run_dir),
+        );
+        assert!(eps_off.is_empty());
+
+        // 4. Global `enabled: false` disables EasyTier fallback for all peers.
+        std::fs::write(&cfg_path, r#"{"easytier":{"enabled":false}}"#).unwrap();
+        let eps_disabled = resolve_easytier_fallback_endpoints_from(
+            TARGET_PEER,
+            Some(&cfg_path),
+            Some(&run_dir),
+        );
+        assert!(eps_disabled.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_direct_stub(
+        peer_id: &'static str,
+        rs_sk: sign::SecretKey,
+        legacy_unencrypted: bool,
+    ) -> (SocketAddr, Vec<u8>) {
+        let (sign_pk, sign_sk) = sign::gen_keypair();
+        let make_id_pk = move |pk: &[u8], kx_version| {
+            IdPk {
+                id: peer_id.to_owned(),
+                pk: pk.to_vec().into(),
+                kx_version,
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+        let signed_id_pk = sign::sign(&make_id_pk(&sign_pk.0, 0), &rs_sk);
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, addr)) = listener.accept().await else {
+                return;
+            };
+            let mut s = FramedStream::from(stream, addr);
+            if legacy_unencrypted {
+                let mut m = Message::new();
+                m.set_hash(Hash::default());
+                let _ = s.send(&m).await;
+                return;
+            }
+            let Some(Ok(bytes)) = s.next().await else {
+                return;
+            };
+            let Ok(msg) = Message::parse_from_bytes(&bytes) else {
+                return;
+            };
+            let expected = format!("{}{}", crate::DIRECT_SECURE_PROBE_PREFIX, peer_id);
+            let matched = matches!(
+                msg.union,
+                Some(message::Union::SignedId(si)) if si.id.as_ref() == expected.as_bytes()
+            );
+            if !matched {
+                return;
+            }
+            let (our_pk_b, our_sk_b) = box_::gen_keypair();
+            let mut out = Message::new();
+            out.set_signed_id(SignedId {
+                id: sign::sign(&make_id_pk(&our_pk_b.0, KX_VERSION_LATEST), &sign_sk).into(),
+                ..Default::default()
+            });
+            if s.send(&out).await.is_err() {
+                return;
+            }
+            let Some(Ok(bytes)) = s.next().await else {
+                return;
+            };
+            let Some(message::Union::PublicKey(pk)) =
+                Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union)
+            else {
+                return;
+            };
+            let key =
+                Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b).unwrap();
+            let t = KxTranscript {
+                initiator_pk: &pk.asymmetric_value,
+                responder_pk: &our_pk_b.0,
+                advertised: KX_VERSION_LATEST,
+                picked: pk.kx_version,
+            };
+            s.set_key_split(key, false, &t).unwrap();
+            let mut ping = Message::new();
+            ping.set_test_delay(TestDelay {
+                time: 42,
+                ..Default::default()
+            });
+            let _ = s.send(&ping).await;
+        });
+        (listen_addr, signed_id_pk)
+    }
+
+    #[tokio::test]
+    async fn easytier_fallback_skips_wrong_and_legacy_peers_and_connects_verified_peer() {
+        let (rs_pk, rs_sk) = sign::gen_keypair();
+        let rs_key_b64 = crate::encode64(rs_pk.0);
+
+        let (wrong_addr, _) = spawn_direct_stub("1880407243", rs_sk.clone(), false).await;
+        let (legacy_addr, _) = spawn_direct_stub(TARGET_PEER, rs_sk.clone(), true).await;
+        let (right_addr, right_signed_id_pk) =
+            spawn_direct_stub(TARGET_PEER, rs_sk.clone(), false).await;
+
+        // Fail-closed when signed_id_pk is empty.
+        assert!(
+            Client::try_easytier_fallback_endpoints(TARGET_PEER, &[], &rs_key_b64, &[right_addr])
+                .await
+                .is_none()
+        );
+
+        // Skips wrong peer ID and unencrypted legacy server, succeeds on verified peer.
+        let (mut conn, pk) = Client::try_easytier_fallback_endpoints(
+            TARGET_PEER,
+            &right_signed_id_pk,
+            &rs_key_b64,
+            &[wrong_addr, legacy_addr, right_addr],
+        )
+        .await
+        .expect("verified EasyTier peer should succeed");
+        assert!(pk.is_some());
+        assert!(conn.is_secured());
+
+        let bytes = conn.next().await.unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(matches!(msg.union, Some(message::Union::TestDelay(t)) if t.time == 42));
+    }
+
+    #[tokio::test]
+    async fn four_tier_priority_prefers_p2p_over_easytier_and_easytier_over_relay() {
+        // 1. Even if EasyTier (direct = false) finishes at 10ms, UDP P2P (direct = true) at 80ms wins.
+        let p2p_wins = race_transports_prefer_webrtc(
+            async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(("UDP", true))
+            }
+            .boxed(),
+            vec![async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(("EasyTier", false))
+            }
+            .boxed()],
+            1_000,
+            |r| r.1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2p_wins, ("UDP", true));
+
+        // 2. When P2P fails, EasyTier (Tier 3) wins over hbbr Relay (Tier 4).
+        let et_wins = race_transports_prefer_webrtc(
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Err::<(&'static str, bool), _>(anyhow!("UDP punch failed"))
+            }
+            .boxed(),
+            vec![async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(("EasyTier", false))
+            }
+            .boxed()],
+            1_000,
+            |r| r.1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(et_wins, ("EasyTier", false));
     }
 }

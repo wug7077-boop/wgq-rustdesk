@@ -1501,6 +1501,7 @@ class ConnectionModeBadge extends StatelessWidget {
 
   static Color dotColorFor(bool direct, String streamType) {
     final st = streamType.trim();
+    if (st == 'EasyTier') return const Color(0xFF0EA5E9);
     if (!direct) return const Color(0xFFF59E0B);
     if (st == 'LAN') return const Color(0xFF10B981);
     return const Color(0xFF22C55E);
@@ -1527,6 +1528,13 @@ class ConnectionModeBadge extends StatelessWidget {
       tunBg = const Color(0xDE0D1117);
       tunBorder = const Color(0xB84F8CFF);
       tunText = const Color(0xFFBAE6FD);
+    } else if (st == 'EasyTier') {
+      modeBg = isDark ? const Color(0x290EA5E9) : const Color(0x210284C7);
+      modeBorder = isDark ? const Color(0x660EA5E9) : const Color(0x4D0284C7);
+      modeText = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0369A1);
+      tunBg = isDark ? const Color(0x2B4F8CFF) : const Color(0x212563EB);
+      tunBorder = isDark ? const Color(0x664F8CFF) : const Color(0x4D2563EB);
+      tunText = isDark ? const Color(0xFF93C5FD) : const Color(0xFF2563EB);
     } else if (!direct) {
       modeBg = isDark ? const Color(0x29F59E0B) : const Color(0x24D97706);
       modeBorder = isDark ? const Color(0x66F59E0B) : const Color(0x52D97706);

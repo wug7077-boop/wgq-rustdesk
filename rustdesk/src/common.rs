@@ -61,6 +61,10 @@ pub const PLATFORM_ANDROID: &str = "Android";
 pub const TIMER_OUT: Duration = Duration::from_secs(1);
 pub(crate) const API_LOG_INTERVAL: Duration = Duration::from_secs(600);
 pub const DEFAULT_KEEP_ALIVE: i32 = 60_000;
+/// Pre-handshake probe prefix sent on port 21118 (`direct_server`) by the automatic
+/// Tier-3 EasyTier fallback so the peer can verify the target ID and upgrade to a full
+/// Ed25519 + X25519 encrypted handshake without breaking legacy direct-IP clients.
+pub(crate) const DIRECT_SECURE_PROBE_PREFIX: &str = "WGQ_DIRECT_SECURE:";
 
 const MIN_VER_MULTI_UI_SESSION: &str = "1.2.4";
 
@@ -2901,14 +2905,35 @@ const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
 
 /// Relative port offsets probed during IPv4 UDP hole punching:
-/// - `0` hits the rendezvous-observed port first (Cone NAT & legacy clients).
-/// - `+2` is the fixed point for two sequential `+1` Symmetric NATs: probe 0 (`+0`) consumes
-///   local NAT port `E+1`, so probe 1 (`+2`) allocates `E+2` and targets peer's `E+2`,
-///   colliding head-on.
-/// - The permutation `[0, 2, 5, 3, 6, 4, 1, -1]` collides on sequential `+1` Symmetric NATs
-///   for all small drift combinations `(0,0)`, `(0,1)`, `(1,0)`, `(1,1)`, while `+1` and `-1`
-///   cover Port-Restricted Cone <-> Symmetric (`+1`) and decrementing NATs.
-const PUNCH_PORT_OFFSETS: [i32; 8] = [0, 2, 5, 3, 6, 4, 1, -1];
+/// - Phase 1 (`[0, 2, 5, 3, 6, 4, 1, -1]`):
+///   * `0` hits the rendezvous-observed port first (Cone NAT & legacy clients) and pins the
+///     local Symmetric NAT's `E_0` mapping for `(local -> peer_addr)` BEFORE any sweep runs.
+///   * `+2` is the fixed point for two sequential `+1` Symmetric NATs, while `[0,2,5,3,6,4,1,-1]`
+///     covers all small drift pairs `(0,0)`, `(0,1)`, `(1,0)`, `(1,1)`.
+/// - Phase 2 (`+7 .. +64` and `-2 .. -4`):
+///   * On shared ISP CGNAT (`SymmetricEasyInc`), concurrent flows (e.g. WebRTC STUN or other LAN
+///     devices) frequently shift `E_0` by `+4 .. +40` ports relative to what `hbbs` observed.
+///   * Burst-sweeping up to `+64` opens clean outbound conntrack entries across the full drift
+///     window on a `PortRestricted` Cone NAT peer (at zero extra NAT port cost) BEFORE remote
+///     packets arrive and poison router conntrack (Linux netfilter / TP-LINK unsolicited-UDP
+///     conntrack poisoning).
+///   * NOTE: RustDesk's `test_nat_type` tests TCP (not UDP), which can misclassify a UDP Cone NAT
+///     as `SYMMETRIC`; running this unified burst on IPv4 avoids depending on TCP NAT guesses.
+const PUNCH_PORT_OFFSETS: [i32; 69] = [
+    0, 2, 5, 3, 6, 4, 1, -1,
+    7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+    37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+    47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+    57, 58, 59, 60, 61, 62, 63, 64, -2, -3, -4,
+];
+const PUNCH_PHASE1_LEN: usize = 8;
+/// Low TTL used by the WAN IPv4 listener's initial `t=0` pre-open burst (RFC 5128 §3.6).
+/// Crosses up to 3 local NAT layers (home router + optical modem + ISP CGNAT) to open clean
+/// outbound mappings on our side, then expires inside the local ISP backbone before reaching
+/// and poisoning the remote peer's router conntrack (which hasn't sent its own burst yet).
+const PUNCH_PREOPEN_TTL: u32 = 4;
 
 fn punch_probe_target(base: SocketAddr, offset: i32) -> Option<SocketAddr> {
     let port = base.port() as i32 + offset;
@@ -2961,6 +2986,12 @@ pub async fn punch_udp(
     while socket.try_recv_from(&mut data).is_ok() {}
 
     let expected_peer_ip = hbb_common::try_into_v4(peer_addr).ip();
+    let is_wan_ipv4 = match expected_peer_ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_private() && !v4.is_link_local() && !v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(_) => false,
+    };
     let offsets: &[i32] = if peer_addr.is_ipv6() {
         &[0]
     } else {
@@ -2983,8 +3014,6 @@ pub async fn punch_udp(
         peer_addr
     };
 
-    let mut retry_interval = Duration::from_millis(20);
-    const INITIAL_SWEEP_MAX_INTERVAL: Duration = Duration::from_millis(80);
     const MAX_INTERVAL: Duration = Duration::from_millis(200);
     // Both ends start within one rendezvous round trip of each other and the acknowledgement is
     // one peer round trip, so a pair that has not answered in this long is not going to. The old
@@ -2995,9 +3024,35 @@ pub async fn punch_udp(
     let mut acked = false;
     let mut recv_errors = 0u32;
 
-    let first_target = next_probe_target(resolved_peer, &mut probe_idx);
-    socket.send_to(&probe, first_target).await.ok();
-    probes_sent += 1;
+    // Initial wave at t=0:
+    // - On WAN IPv4, the listener starts ~1 rendezvous RTT before the connector. Sending the
+    //   initial burst with a low TTL (`PUNCH_PREOPEN_TTL = 4`) opens all local NAT pinholes /
+    //   CGNAT mappings immediately without letting premature packets reach and poison the
+    //   remote router's netfilter conntrack before the connector bursts its own pinholes.
+    // - The connector (and local/LAN/IPv6 peers) bursts immediately at normal TTL so it hits
+    //   the listener's already-pre-opened mappings in 1 RTT.
+    if offsets.len() > 1 {
+        let orig_ttl = if listen && is_wan_ipv4 {
+            let saved = socket.ttl().unwrap_or(64);
+            let _ = socket.set_ttl(PUNCH_PREOPEN_TTL);
+            Some(saved)
+        } else {
+            None
+        };
+        for &offset in offsets {
+            if let Some(target) = punch_probe_target(peer_addr, offset) {
+                socket.send_to(&probe, target).await.ok();
+                probes_sent += 1;
+            }
+        }
+        if let Some(saved) = orig_ttl {
+            let _ = socket.set_ttl(saved);
+        }
+    } else {
+        let first_target = next_probe_target(resolved_peer, &mut probe_idx);
+        socket.send_to(&probe, first_target).await.ok();
+        probes_sent += 1;
+    }
 
     let tm = Instant::now();
     // Absolute instants, not relative sleeps: `select!` rebuilds every arm each iteration, so a
@@ -3005,6 +3060,12 @@ pub async fn punch_udp(
     // both defeats MAX_TIME and starves the retransmit, and the peer decides the rate - an
     // old-build peer's empty datagrams match no arm below and loop without even a pause.
     let deadline = tm + MAX_TIME;
+    let mut retry_interval = if offsets.len() > 1 {
+        Duration::from_millis(80)
+    } else {
+        Duration::from_millis(20)
+    };
+    let mut retry_wave: u32 = 0;
     let mut next_probe = tm + retry_interval;
 
     loop {
@@ -3015,15 +3076,40 @@ pub async fn punch_udp(
                 );
             }
             _ = tokio::time::sleep_until(next_probe) => {
-                let target = next_probe_target(resolved_peer, &mut probe_idx);
-                socket.send_to(&probe, target).await.ok();
-                probes_sent += 1;
-                if resolved_peer.is_none() && (probes_sent as usize) < offsets.len() {
-                    retry_interval = std::cmp::min(
-                        retry_interval.mul_f64(1.25),
-                        INITIAL_SWEEP_MAX_INTERVAL,
-                    );
+                if let Some(locked) = resolved_peer {
+                    socket.send_to(&probe, locked).await.ok();
+                    probes_sent += 1;
+                    retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
+                } else if offsets.len() > 1 && retry_wave == 0 {
+                    // Wave 1 (~80ms): full-TTL Phase 1 burst after both sides have opened NATs.
+                    for &offset in &offsets[..PUNCH_PHASE1_LEN.min(offsets.len())] {
+                        if let Some(target) = punch_probe_target(peer_addr, offset) {
+                            socket.send_to(&probe, target).await.ok();
+                            probes_sent += 1;
+                        }
+                    }
+                    retry_wave = 1;
+                    retry_interval = Duration::from_millis(120);
+                } else if offsets.len() > PUNCH_PHASE1_LEN && retry_wave == 1 {
+                    // Wave 2 (~200ms): full-TTL wide-sweep + offset 0 in case peer started late.
+                    socket.send_to(&probe, peer_addr).await.ok();
+                    probes_sent += 1;
+                    for &offset in &offsets[PUNCH_PHASE1_LEN..] {
+                        if let Some(target) = punch_probe_target(peer_addr, offset) {
+                            socket.send_to(&probe, target).await.ok();
+                            probes_sent += 1;
+                        }
+                    }
+                    retry_wave = 2;
+                    retry_interval = Duration::from_millis(150);
                 } else {
+                    let target = next_probe_target(resolved_peer, &mut probe_idx);
+                    socket.send_to(&probe, target).await.ok();
+                    probes_sent += 1;
+                    if offsets.len() > 1 && target != peer_addr {
+                        socket.send_to(&probe, peer_addr).await.ok();
+                        probes_sent += 1;
+                    }
                     retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
                 }
                 next_probe = Instant::now() + retry_interval;
@@ -3444,11 +3530,12 @@ mod tests {
             }
         }
 
-        // 2) Sequential +1 Symmetric (A) <-> Port-Restricted Cone (B)
-        let mut nat_a = SequentialSymmetricNat::new(base_a.port(), 0);
-        let mut cone_b_opened: HashSet<u16> = HashSet::new();
-        let mut cone_hit = None;
-        for _cycle in 0..2 {
+        // 2) Sequential +1 Symmetric (A) <-> Port-Restricted Cone (B), including large shared
+        // CGNAT port drifts (+0, +7, +14, +25, +42, +63) in both start orders.
+        for drift in [0u16, 7, 14, 25, 42, 63] {
+            let mut nat_a = SequentialSymmetricNat::new(base_a.port(), drift);
+            let mut cone_b_opened: HashSet<u16> = HashSet::new();
+            let mut cone_hit = None;
             for &offset in &PUNCH_PORT_OFFSETS {
                 let dst_b = punch_probe_target(base_b, offset).unwrap().port();
                 let src_a = nat_a.send_to(dst_b);
@@ -3463,11 +3550,57 @@ mod tests {
                     break;
                 }
             }
-            if cone_hit.is_some() {
-                break;
+            assert_eq!(
+                cone_hit,
+                Some((base_a.port() + 1 + drift, base_b.port())),
+                "expected Symmetric(drift=+{drift}) <-> Port-Restricted Cone hit in cycle 0"
+            );
+
+            // Reverse order: Cone (B) sweeps first and finishes before Symmetric (A) sends offset=0.
+            let mut nat_a_late = SequentialSymmetricNat::new(base_a.port(), drift);
+            let mut cone_b_early: HashSet<u16> = HashSet::new();
+            for &offset in &PUNCH_PORT_OFFSETS {
+                cone_b_early.insert(punch_probe_target(base_a, offset).unwrap().port());
             }
+            let src_a_first = nat_a_late.send_to(base_b.port());
+            assert!(
+                cone_b_early.contains(&src_a_first),
+                "expected Symmetric(drift=+{drift}) first probe to hit Cone pre-opened pinhole"
+            );
         }
-        assert_eq!(cone_hit, Some((base_a.port() + 1, base_b.port())));
+    }
+
+    // Verify end-to-end async `punch_udp` converges well within MAX_TIME when one peer's NAT
+    // shifts the external port by +24 (typical shared ISP CGNAT drift) while the other is Cone.
+    #[tokio::test]
+    async fn test_udp_punch_wide_sweep_large_cgnat_drift() {
+        let cone_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cone_addr = cone_sock.local_addr().unwrap();
+        let (sym_sock_raw, sym_advertised_port) = bind_shifted_udp_port(36000, 24).await;
+        let sym_sock = Arc::new(sym_sock_raw);
+        let sym_real = sym_sock.local_addr().unwrap();
+        let sym_advertised = SocketAddr::from(([127, 0, 0, 1], sym_advertised_port));
+        assert_eq!(sym_real.port(), sym_advertised_port + 24);
+
+        let sym_for_punch = sym_sock.clone();
+        let cone_for_punch = cone_sock.clone();
+        let listener = tokio::spawn(async move { punch_udp(sym_for_punch, cone_addr, true).await });
+        let connector = tokio::spawn(async move {
+            let res = punch_udp(cone_for_punch.clone(), sym_advertised, false).await?;
+            assert!(res.is_none());
+            cone_for_punch.send(b"KCP_WIDE_OK").await?;
+            Ok::<(), hbb_common::anyhow::Error>(())
+        });
+
+        connector.await.unwrap().expect("wide-sweep connector must succeed");
+        let init_pkt = listener
+            .await
+            .unwrap()
+            .expect("wide-sweep listener must succeed")
+            .expect("listener must receive first payload");
+        assert_eq!(&init_pkt[..], b"KCP_WIDE_OK");
+        assert_eq!(cone_sock.peer_addr().unwrap(), sym_real);
+        assert_eq!(sym_sock.peer_addr().unwrap(), cone_addr);
     }
 
     #[test]
